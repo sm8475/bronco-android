@@ -1,0 +1,333 @@
+Subject: [PATCH] gnss: give the engine the time
+
+It asks for the time, and the framework gets it from the network.
+---
+diff --git a/crates/gnss-core/src/driver.rs b/crates/gnss-core/src/driver.rs
+index db86d79..6b2e907 100644
+--- a/crates/gnss-core/src/driver.rs
++++ b/crates/gnss-core/src/driver.rs
+@@ -69,6 +69,10 @@ pub fn send<T: Transport>(
+         Command::SetOperationMode(mode) => {
+             return outcome(loc.set_operation_mode(*mode, timeout));
+         }
++        Command::InjectTime {
++            time_ms,
++            uncertainty_ms,
++        } => return outcome(loc.inject_utc_time(*time_ms, *uncertainty_ms, timeout)),
+         Command::Start(req) => {
+             outcome(loc.set_engine_lock(loc::engine_lock::NONE, timeout))?;
+             loc.start(req, timeout)
+@@ -133,7 +137,13 @@ mod tests {
+                 .unwrap();
+             let mut inbox = self.inbox.borrow_mut();
+             inbox.push_back(encode(MessageType::Response, h.txn_id, h.msg_id, ok));
+-            if [loc::msg::SET_OPERATION_MODE, loc::msg::SET_ENGINE_LOCK].contains(&h.msg_id) {
++            if [
++                loc::msg::SET_OPERATION_MODE,
++                loc::msg::SET_ENGINE_LOCK,
++                loc::msg::INJECT_UTC_TIME,
++            ]
++            .contains(&h.msg_id)
++            {
+                 let st = TlvWriter::new()
+                     .put(0x01, &self.op_status)
+                     .finish()
+diff --git a/crates/gnss-core/src/state.rs b/crates/gnss-core/src/state.rs
+index d3f4a3f..bb52683 100644
+--- a/crates/gnss-core/src/state.rs
++++ b/crates/gnss-core/src/state.rs
+@@ -11,14 +11,16 @@ use qmi::{DecodeError, Message, MessageType, Sensitive};
+ 
+ /// `gnssSetCapabilitiesCb` value: the modem schedules periodic fixes
+ /// itself. No MSB/MSA (no A-GNSS yet), no single shot (always periodic,
+-/// the framework stops the session), no time injection yet.
+-pub const CAPABILITIES: i32 = capability::SCHEDULING;
++/// the framework stops the session). The framework gives the time when asked.
++pub const CAPABILITIES: i32 = capability::SCHEDULING | capability::ON_DEMAND_TIME;
+ 
+-/// The LOC events registered: fixes, satellites, NMEA and engine state.
++/// The LOC events registered: fixes, satellites, NMEA, engine state and
++/// requests for the time.
+ pub const EVENTS: u64 = loc::event::POSITION_REPORT
+     | loc::event::GNSS_SV_INFO
+     | loc::event::NMEA
+-    | loc::event::ENGINE_STATE;
++    | loc::event::ENGINE_STATE
++    | loc::event::INJECT_TIME_REQUEST;
+ 
+ /// The shortest fix interval asked of the modem, in milliseconds (the
+ /// framework's usual 1 Hz; faster rates are untested on doha's modem).
+@@ -38,6 +40,13 @@ pub enum Request {
+     StopSvStatus,
+     StartNmea,
+     StopNmea,
++    /// `injectTime`: `time_ms` (Unix) was right at `reference_ms` of the time
++    /// since boot.
++    InjectTime {
++        time_ms: i64,
++        reference_ms: i64,
++        uncertainty_ms: i32,
++    },
+ }
+ 
+ /// A LOC request for the service to send (see [`crate::driver`]).
+@@ -51,6 +60,11 @@ pub enum Command {
+     Start(loc::Start),
+     /// Stop the session with this id.
+     Stop(u8),
++    /// Tell the engine the time.
++    InjectTime {
++        time_ms: u64,
++        uncertainty_ms: u32,
++    },
+ }
+ 
+ /// What changed the state.
+@@ -76,6 +90,8 @@ pub enum Event {
+     Nmea(Sensitive<String>),
+     /// [`loc::engine_state`].
+     EngineState(u32),
++    /// The modem asks for the time.
++    TimeWanted,
+ }
+ 
+ impl Event {
+@@ -90,6 +106,7 @@ impl Event {
+             loc::msg::GNSS_SV_INFO => Event::SvInfo(SvInfoReport::parse(m)?),
+             loc::msg::NMEA => Event::Nmea(loc::parse_nmea(m)?),
+             loc::msg::ENGINE_STATE => Event::EngineState(loc::parse_engine_state(m)?),
++            loc::msg::INJECT_TIME_REQUEST => Event::TimeWanted,
+             _ => return Ok(None),
+         }))
+     }
+@@ -110,6 +127,8 @@ pub enum Callback {
+         timestamp_ms: i64,
+         sentence: Sensitive<String>,
+     },
++    /// `gnssRequestTimeCb`.
++    RequestTime,
+ }
+ 
+ /// What to do after an event, in order.
+@@ -168,7 +187,10 @@ impl GnssState {
+     pub fn apply(&mut self, event: Event, now: Now) -> Vec<Action> {
+         let mut out = Vec::new();
+         match event {
+-            Event::Framework(r) => self.request(r, &mut out),
++            Event::Framework(r) => self.request(r, now, &mut out),
++            Event::TimeWanted => out.push(Action::Notify(Callback::RequestTime)),
++            // Help only: a session runs without it.
++            Event::CommandFailed(Command::InjectTime { .. }) => {}
+             Event::ServiceUp => {
+                 self.forget_modem();
+                 self.connected = true;
+@@ -191,7 +213,7 @@ impl GnssState {
+                             .stop_sent
+                             .filter(|&(i, n)| i == id && n < MAX_STOP_ATTEMPTS);
+                     }
+-                    Command::SetOperationMode(_) => {}
++                    Command::SetOperationMode(_) | Command::InjectTime { .. } => {}
+                 }
+                 // Whatever failed, the batch's Start (always last) wasn't
+                 // confirmed.
+@@ -241,7 +263,7 @@ impl GnssState {
+         out
+     }
+ 
+-    fn request(&mut self, r: Request, out: &mut Vec<Action>) {
++    fn request(&mut self, r: Request, now: Now, out: &mut Vec<Action>) {
+         match r {
+             Request::SetPositionMode(o) => {
+                 if o == self.options {
+@@ -283,6 +305,23 @@ impl GnssState {
+             Request::StopSvStatus => self.sv_status = false,
+             Request::StartNmea => self.nmea = true,
+             Request::StopNmea => self.nmea = false,
++            Request::InjectTime {
++                time_ms,
++                reference_ms,
++                uncertainty_ms,
++            } => {
++                let age_ms = now.elapsed_realtime_ns / 1_000_000 - reference_ms;
++                let time_ms = u64::try_from(time_ms.saturating_add(age_ms));
++                let uncertainty_ms = u32::try_from(uncertainty_ms);
++                if let (true, true, Ok(time_ms), Ok(uncertainty_ms)) =
++                    (self.connected, age_ms >= 0, time_ms, uncertainty_ms)
++                {
++                    out.push(Action::Send(Command::InjectTime {
++                        time_ms,
++                        uncertainty_ms,
++                    }));
++                }
++            }
+         }
+     }
+ 
+@@ -451,6 +490,37 @@ mod tests {
+         s
+     }
+ 
++    #[test]
++    fn time() {
++        let now = Now {
++            elapsed_realtime_ns: 5_000_000_000,
++            unix_time_ms: 0,
++        };
++        let inject = |reference_ms| {
++            fw(Request::InjectTime {
++                time_ms: 1_700_000_000_000,
++                reference_ms,
++                uncertainty_ms: 20,
++            })
++        };
++        let mut s = GnssState::new();
++        assert!(s.apply(inject(3000), now).is_empty());
++        let mut s = running();
++        assert_eq!(
++            notifies(&s.apply(Event::TimeWanted, now)),
++            [Callback::RequestTime]
++        );
++        let c = Command::InjectTime {
++            time_ms: 1_700_000_002_000,
++            uncertainty_ms: 20,
++        };
++        assert_eq!(sends(&s.apply(inject(3000), now)), [c]);
++        assert!(s.apply(inject(6000), now).is_empty());
++        // A refused time leaves the session alone.
++        s.apply(Event::CommandFailed(c), now);
++        assert_eq!(s.session(), Some(1));
++    }
++
+     #[test]
+     fn start_stop() {
+         let mut s = GnssState::new();
+diff --git a/crates/qmi/src/loc.rs b/crates/qmi/src/loc.rs
+index b095e44..f32a291 100644
+--- a/crates/qmi/src/loc.rs
++++ b/crates/qmi/src/loc.rs
+@@ -26,8 +26,10 @@ pub mod msg {
+     pub const POSITION_REPORT: u16 = 0x0024;
+     pub const GNSS_SV_INFO: u16 = 0x0025;
+     pub const NMEA: u16 = 0x0026;
++    pub const INJECT_TIME_REQUEST: u16 = 0x0028;
+     pub const ENGINE_STATE: u16 = 0x002b;
+     /// Request, response and the indication carrying the outcome.
++    pub const INJECT_UTC_TIME: u16 = 0x0038;
+     pub const SET_ENGINE_LOCK: u16 = 0x003a;
+     pub const SET_OPERATION_MODE: u16 = 0x004a;
+ }
+@@ -180,6 +182,15 @@ pub fn set_engine_lock_request(lock: u32) -> Vec<u8> {
+         .expect("fixed size")
+ }
+ 
++/// Inject UTC Time request: Unix milliseconds and their uncertainty.
++pub fn inject_utc_time_request(time_ms: u64, uncertainty_ms: u32) -> Vec<u8> {
++    TlvWriter::new()
++        .put(0x01, &time_ms)
++        .put(0x02, &uncertainty_ms)
++        .finish()
++        .expect("fixed size")
++}
++
+ /// Set Operation Mode request.
+ pub fn set_operation_mode_request(mode: u32) -> Vec<u8> {
+     TlvWriter::new()
+@@ -470,6 +481,26 @@ impl<T: Transport> Loc<T> {
+         Ok(indication_status(&ind)?)
+     }
+ 
++    /// Gives the engine the time; waits and returns like
++    /// [`Loc::set_operation_mode`].
++    pub fn inject_utc_time(
++        &mut self,
++        time_ms: u64,
++        uncertainty_ms: u32,
++        timeout: Duration,
++    ) -> Result<u32, Error> {
++        let ind = self
++            .client
++            .call_and_wait(
++                msg::INJECT_UTC_TIME,
++                &inject_utc_time_request(time_ms, uncertainty_ms),
++                msg::INJECT_UTC_TIME,
++                timeout,
++            )?
++            .ok_or(Error::Timeout)?;
++        Ok(indication_status(&ind)?)
++    }
++
+     /// Starts a positioning session.
+     pub fn start(&mut self, req: &Start, timeout: Duration) -> Result<(), Error> {
+         self.client.call(msg::START, &req.encode(), timeout)?;
+diff --git a/daemons/gnss-hal/src/gnss.rs b/daemons/gnss-hal/src/gnss.rs
+index 9a51e94..7f895f2 100644
+--- a/daemons/gnss-hal/src/gnss.rs
++++ b/daemons/gnss-hal/src/gnss.rs
+@@ -241,8 +241,8 @@ mod tests {
+     use super::*;
+     use crate::testutil::*;
+     use gnss_core::aidl::{
+-        location_flags, sv_flags, GnssConstellationType, GnssPositionMode, GnssStatusValue,
+-        PositionModeOptions,
++        capability, location_flags, sv_flags, GnssConstellationType, GnssPositionMode,
++        GnssStatusValue, PositionModeOptions,
+     };
+     use gnss_core::{CAPABILITIES, EVENTS};
+     use qmi::error_code;
+@@ -297,7 +297,7 @@ mod tests {
+             [Callback::Status(GnssStatusValue::SessionBegin)]
+         );
+         assert_eq!(g.retry_due(), None);
+-        assert_eq!(CAPABILITIES, gnss_core::aidl::capability::SCHEDULING);
++        assert_eq!(CAPABILITIES & (capability::MSB | capability::MSA), 0);
+     }
+ 
+     #[test]
+diff --git a/daemons/gnss-hal/src/hal/mod.rs b/daemons/gnss-hal/src/hal/mod.rs
+index 8f3a807..8b548fb 100644
+--- a/daemons/gnss-hal/src/hal/mod.rs
++++ b/daemons/gnss-hal/src/hal/mod.rs
+@@ -96,6 +96,7 @@ fn deliver(rx: Receiver<Callback>, slot: Arc<CallbackSlot>) {
+                 "gnssNmeaCb",
+                 cb.gnssNmeaCb(*timestamp_ms, sentence.expose()),
+             ),
++            Callback::RequestTime => check("gnssRequestTimeCb", cb.gnssRequestTimeCb()),
+         }
+         check("gnssReleaseWakelockCb", cb.gnssReleaseWakelockCb());
+     }
+@@ -177,12 +178,18 @@ impl IGnss for GnssHal {
+         Ok(())
+     }
+ 
+-    // Not implemented yet (no CAPABILITY_ON_DEMAND_TIME, no A-GNSS):
+-    // accepted and ignored. The injected location is never logged.
+-    fn injectTime(&self, _: i64, _: i64, _: i32) -> R {
++    fn injectTime(&self, time_ms: i64, reference_ms: i64, uncertainty_ms: i32) -> R {
++        self.shared.request(Request::InjectTime {
++            time_ms,
++            reference_ms,
++            uncertainty_ms,
++        });
+         Ok(())
+     }
+ 
++    // Not implemented yet (no A-GNSS): accepted and ignored. The injected
++    // location is never logged.
++
+     fn injectLocation(&self, _: &g::GnssLocation::GnssLocation) -> R {
+         Ok(())
+     }
+diff --git a/daemons/gnss-hal/src/testutil.rs b/daemons/gnss-hal/src/testutil.rs
+index 22d4a6a..e487344 100644
+--- a/daemons/gnss-hal/src/testutil.rs
++++ b/daemons/gnss-hal/src/testutil.rs
+@@ -140,7 +140,8 @@ impl Transport for MockLoc {
+             let tlvs = TlvWriter::new().put(0x01, &st).finish().unwrap();
+             self.push(MessageType::Indication, 0, id, tlvs);
+         }
+-        if id == loc::msg::SET_ENGINE_LOCK && failure.is_none() {
++        if [loc::msg::SET_ENGINE_LOCK, loc::msg::INJECT_UTC_TIME].contains(&id) && failure.is_none()
++        {
+             let tlvs = TlvWriter::new().put(0x01, &0u32).finish().unwrap();
+             self.push(MessageType::Indication, 0, id, tlvs);
+         }

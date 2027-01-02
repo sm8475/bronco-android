@@ -1,0 +1,110 @@
+Subject: [PATCH] radio-hal: tell Android when the network stops or starts offering IMS voice
+
+This can change while the phone stays registered. Android kept the old
+answer and left the IMS connection closed.
+---
+--- a/crates/ril-core/src/startup.rs
++++ b/crates/ril-core/src/startup.rs
+@@ -10,12 +10,13 @@
+ /// UIM Register Events mask: card status changes.
+ pub const UIM_EVENTS: u32 = uim::event::CARD_STATUS;
+ 
+-/// NAS Register Indications: serving system, signal info and network
+-/// rejects (with System Info indications left as they are: not
+-/// registered, so not sent).
++/// NAS Register Indications: serving system, system info (the network can
++/// start or stop offering IMS voice while the registration stays the
++/// same), signal info and network rejects.
+ pub fn nas_indications() -> IndicationRegistration {
+     IndicationRegistration {
+         serving_system: Some(true),
++        system_info: Some(true),
+         signal_info: Some(true),
+         network_reject: Some((true, false)),
+         ..Default::default()
+@@ -43,9 +44,13 @@
+     #[test]
+     fn requests_encode() {
+         let reg = nas_indications().encode();
+-        // Serving system (0x13), signal info (0x19) and network reject
+-        // (0x21: enable, don't suppress System Info), nothing else.
+-        assert_eq!(reg, vec![0x13, 1, 0, 1, 0x19, 1, 0, 1, 0x21, 2, 0, 1, 0]);
++        // Serving system (0x13), system info (0x18), signal info (0x19) and
++        // network reject (0x21: enable, don't suppress System Info),
++        // nothing else.
++        assert_eq!(
++            reg,
++            vec![0x13, 1, 0, 1, 0x18, 1, 0, 1, 0x19, 1, 0, 1, 0x21, 2, 0, 1, 0]
++        );
+         let th = signal_thresholds().encode().unwrap();
+         assert!(th.starts_with(&[0x10, 5, 0, 4]));
+         assert_eq!(UIM_EVENTS, 1);
+--- a/daemons/radio-hal/src/radio.rs
++++ b/daemons/radio-hal/src/radio.rs
+@@ -881,6 +881,7 @@
+             if msgs.is_empty() {
+                 return;
+             }
++            let mut system_info = false;
+             for (s, m) in msgs {
+                 if s == Svc::Wms {
+                     self.on_wms(&m);
+@@ -890,6 +891,10 @@
+                     self.on_voice(&m);
+                     continue;
+                 }
++                if s == Svc::Nas && m.msg_id() == nas::msg::SYSTEM_INFO {
++                    system_info = true;
++                    continue;
++                }
+                 match Event::from_indication(s.number(), &m) {
+                     Ok(Some(e)) => {
+                         let card = matches!(e, Event::CardStatus(_));
+@@ -902,6 +907,20 @@
+                     Err(e) => warn!("{s:?} indication {:#06x}: {e}", m.msg_id()),
+                 }
+             }
++            if system_info {
++                self.on_system_info();
++            }
++        }
++    }
++
++    /// The LTE system info may have changed without a registration change.
++    /// Android reads it with the registration state, so tell it to.
++    fn on_system_info(&mut self) {
++        let before = self.lte_info;
++        self.log_nas_diagnostics("after system info change");
++        if self.lte_info != before {
++            self.cb.network_state_changed();
++            self.revalidate_ims();
+         }
+     }
+ 
+@@ -5686,6 +5705,26 @@
+     }
+ 
+     #[test]
++    fn ims_voice_support_changes_without_a_registration_change() {
++        let (m, _d, mut r) = active_ims();
++        for offered in [false, true] {
++            m.nas.reply(nas::msg::GET_SYSTEM_INFO, ok(&[0x29, 1, 0, offered as u8]));
++            m.nas.indicate(nas::msg::SYSTEM_INFO, &[]);
++            r.callbacks().clear();
++            r.process(Svc::Nas);
++            assert_eq!(r.lte_info().unwrap().ims_voice, Some(offered));
++            let log = r.callbacks().log();
++            assert!(log.contains(&Cb::Network));
++            assert_eq!(log.contains(&Cb::ImsLost(1, ImsLoss::Ineligible)), !offered);
++        }
++        // The same again: nothing new for Android.
++        m.nas.indicate(nas::msg::SYSTEM_INFO, &[]);
++        r.callbacks().clear();
++        r.process(Svc::Nas);
++        assert!(r.callbacks().log().is_empty());
++    }
++
++    #[test]
+     fn ims_expires_on_fallback_even_with_a_connected_pdn() {
+         let (m, _d, mut r) = active_ims();
+         r.callbacks().clear();

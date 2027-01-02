@@ -1,0 +1,5 @@
+# The codec service looks for the decoder among the video devices.
+allow mediacodec device:dir r_dir_perms;
+get_prop(mediacodec, vendor_video_codec_prop)
+# The message queues of its clients. AOSP has the other direction in app.te.
+allow mediacodec hal_codec2_client:memfd_file { getattr map read write };

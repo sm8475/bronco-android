@@ -1,0 +1,53 @@
+Subject: [PATCH] audio source: put one codec frame in each packet
+
+The microphone was read in whole bursts. With bursts of 40 ms the encoder
+returned two frames at once, which went out as one packet, and the other
+side heard nothing.
+---
+--- a/service/src/com/android/telephony/imsmedia/lib/libimsmedia/core/audio/android/ImsMediaAudioSource.cpp
++++ b/service/src/com/android/telephony/imsmedia/lib/libimsmedia/core/audio/android/ImsMediaAudioSource.cpp
+@@ -14,6 +14,7 @@
+  * limitations under the License.
+  */
+ 
++#include <algorithm>
+ #include <stdio.h>
+ #include <sys/time.h>
+ #include <sys/types.h>
+@@ -257,6 +258,7 @@
+     uint32_t evsFlags = 2;
+     uint8_t outputBuf[PCM_BUFFER_SIZE];
+     int size = 0;
++    int32_t filled = 0;
+ 
+     outputBuf[0] = 0;
+ 
+@@ -273,10 +275,18 @@
+         if (mAudioStream != nullptr &&
+                 AAudioStream_getState(mAudioStream) == AAUDIO_STREAM_STATE_STARTED)
+         {
+-            aaudio_result_t readSize = AAudioStream_read(mAudioStream, buffer, mBufferSize, 0);
++            aaudio_result_t readSize = AAudioStream_read(
++                    mAudioStream, buffer + filled, mBufferSize - filled, 0);
+ 
+             if (readSize > 0)
+             {
++                filled += readSize;
++            }
++
++            if (filled == mBufferSize)
++            {
++                readSize = filled;
++                filled = 0;
+                 IMLOGD_PACKET1(IM_PACKET_LOG_AUDIO, "[run] nReadSize[%d]", readSize);
+                 if (mCodecType == kAudioCodecAmr || mCodecType == kAudioCodecAmrWb)
+                 {
+@@ -373,6 +383,8 @@
+         // Set the buffer size to the burst size - this will give us the minimum
+         // possible latency
+         AAudioStream_setBufferSizeInFrames(mAudioStream, mBufferSize);
++        // A packet carries one codec frame, whatever the size of a burst is
++        mBufferSize = std::min<int32_t>(mSamplingRate / 1000 * mPtime, PCM_BUFFER_SIZE);
+     }
+     else
+     {

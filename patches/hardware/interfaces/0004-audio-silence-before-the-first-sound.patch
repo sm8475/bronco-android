@@ -1,0 +1,23 @@
+Play 40 ms of silence when the speakers start.
+
+The amplifiers raise their gain in steps to avoid a pop, so a short sound right
+after standby was much quieter than the next one.
+
+--- a/audio/aidl/default/primary/StreamPrimary.cpp
++++ b/audio/aidl/default/primary/StreamPrimary.cpp
+@@ -84,7 +84,14 @@
+     if (isStub) {
+         return mStubDriver.start();
+     }
+-    return StreamAlsa::start();
++    const bool wasClosed = mAlsaDeviceProxies.empty();
++    RETURN_STATUS_IF_ERROR(StreamAlsa::start());
++    if (mIsInput || !wasClosed) return ::android::OK;
++    // The amplifiers need about 20 ms to reach their gain and would swallow a click.
++    std::vector<uint8_t> silence(mSampleRate / 25 * mFrameSizeBytes);
++    size_t written;
++    int32_t latencyMs;
++    return StreamAlsa::transfer(silence.data(), mSampleRate / 25, &written, &latencyMs);
+ }
+ 
+ ::android::status_t StreamPrimary::transfer(void* buffer, size_t frameCount,

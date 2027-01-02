@@ -1,0 +1,2 @@
+# Domains that load kernel modules shipped in /vendor/lib/modules.
+attribute bronco_module_loader;

@@ -1,0 +1,58 @@
+From: iljasrb <173992839+iljasrb@users.noreply.github.com>
+Subject: [PATCH] translate: serve carrier settings from /readonly/vendor/fsg
+
+Motorola's modems look for the carrier settings (MCFG files) of the inserted
+SIM in /readonly/vendor/fsg. On Android this is the fsg partition, mounted at
+/vendor/fsg. Serve it on Android only; other systems have no fixed place for it.
+
+diff --git a/translate.c b/translate.c
+index 19fdd48..6c9debc 100644
+--- a/translate.c
++++ b/translate.c
+@@ -34,6 +34,8 @@
+ #else
+ #define FIRMWARE_BASE	"/vendor/firmware/"
+ #define TQFTPSERV_RW_DIR	"/data/vendor/tmp/tqftpserv"
++#define READONLY_VENDOR_FSG_PATH	"/readonly/vendor/fsg/"
++#define VENDOR_FSG_DIR	"/vendor/fsg/"
+ #endif
+ 
+ static int open_maybe_compressed(const char *path);
+@@ -201,6 +203,26 @@ static int translate_readwrite(const char *file, int flags)
+ 	return fd;
+ }
+ 
++#ifdef ANDROID
++/**
++ * translate_vendor_fsg() - open "file" from the mounted fsg partition
++ * @file:	relative path of the requested file, with /readonly/vendor/fsg/ stripped
++ *
++ * Return: opened fd on success, -1 otherwise
++ */
++static int translate_vendor_fsg(const char *file)
++{
++	char path[PATH_MAX];
++
++	if (snprintf(path, sizeof(path), VENDOR_FSG_DIR "%s", file) >= (int)sizeof(path)) {
++		errno = ENAMETOOLONG;
++		return -1;
++	}
++
++	return open(path, O_RDONLY);
++}
++#endif
++
+ /**
+  * sanitize_path() - check a requested path for directory traversal
+  * @path:	path to check
+@@ -270,6 +292,10 @@ int translate_open(const char *path, int flags)
+ 		return translate_readonly(path + strlen(READONLY_VENDOR_MNT_PATH));
+ 	else if (!strncmp(path, READONLY_VENDOR_PATH, strlen(READONLY_VENDOR_PATH)))
+ 		return translate_readonly(path + strlen(READONLY_VENDOR_PATH));
++#ifdef ANDROID
++	else if (!strncmp(path, READONLY_VENDOR_FSG_PATH, strlen(READONLY_VENDOR_FSG_PATH)))
++		return translate_vendor_fsg(path + strlen(READONLY_VENDOR_FSG_PATH));
++#endif
+ 
+ 	fprintf(stderr, "invalid path %s, rejecting\n", path);
+ 	errno = ENOENT;

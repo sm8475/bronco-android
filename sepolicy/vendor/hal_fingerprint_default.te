@@ -1,0 +1,11 @@
+# The app in the secure world does the work; the service hands it over,
+# powers the sensor and keeps the app's encrypted files.
+allow hal_fingerprint_default tee_device:chr_file rw_file_perms;
+allow hal_fingerprint_default qseecom_heap_device:chr_file r_file_perms;
+allow hal_fingerprint_default fingerprint_sensor_device:chr_file rw_file_perms;
+r_dir_file(hal_fingerprint_default, vendor_firmware_file)
+r_dir_file(hal_fingerprint_default, sysfs_batteryinfo)
+allow hal_fingerprint_default sysfs_finger_light:file rw_file_perms;
+get_prop(hal_fingerprint_default, vendor_fingerprint_prop)
+get_prop(hal_fingerprint_default, vendor_tee_prop)
+r_dir_file(hal_fingerprint_default, mnt_vendor_file)

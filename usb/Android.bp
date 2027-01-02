@@ -1,0 +1,6 @@
+sh_binary {
+    name: "bronco-usb-awake",
+    vendor: true,
+    src: "bronco-usb-awake.sh",
+    filename: "bronco-usb-awake",
+}

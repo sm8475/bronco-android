@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Default for LineageOS wake on power connection changes. -->
+    <bool name="config_unplugTurnsOnScreen">true</bool>
+    <!-- Off in AOSP; without it there is no gesture pill and no back gesture. -->
+    <bool name="config_showNavigationBar">true</bool>
+    <!-- Needs the light sensor from the sensor HAL. -->
+    <bool name="config_automatic_brightness_available">true</bool>
+    <!-- The touchscreen detects it by itself while the screen is off. -->
+    <bool name="config_supportDoubleTapWake">true</bool>
+    <!-- Doze shows notifications and the fingerprint sensor while the screen is
+         off. Both values are the stock ones. -->
+    <string name="config_dozeComponent" translatable="false">com.android.systemui/com.android.systemui.doze.DozeService</string>
+    <bool name="config_dozeAfterScreenOffByDefault">true</bool>
+    <!-- The panel has no low-power mode here yet, so an always-on display would
+         run at full power. -->
+    <bool name="config_dozeAlwaysOnDisplayAvailable">false</bool>
+    <!-- The camera hole. The status bar takes its height from it. -->
+    <string name="config_mainBuiltInDisplayCutout" translatable="false">M -30,0 L 30,0 L 30,110 L -30,110 Z</string>
+    <dimen name="status_bar_height_portrait">110px</dimen>
+    <!-- The radio service reports a removed or new SIM. Without this Android
+         asks for a restart. -->
+    <bool name="config_hotswapCapable">true</bool>
+    <!-- One fixed refresh rate, 120 Hz unless the user chooses 60, 90 or
+         144 Hz as the peak rate in the settings. The panel has another gamma
+         table for each rate, so every automatic change is a visible step in
+         brightness. No default rate and no zone rate: both would hold 144 Hz
+         back at 120 Hz. build.prop leaves the idle timer and content detection
+         off for the same reason. -->
+    <integer name="config_defaultRefreshRate">0</integer>
+    <integer name="config_defaultPeakRefreshRate">120</integer>
+    <integer name="config_defaultRefreshRateInZone">0</integer>
+    <!-- The ROM lists a fingerprint reader behind the old HIDL interface. Ours
+         describes itself over AIDL; with both, Android looks for the old one. -->
+    <string-array name="config_biometric_sensors" translatable="false" />
+    <!-- Predicted satellite orbits for the modem, from Qualcomm's public servers. -->
+    <string-array name="config_gnssParameters" translatable="false">
+        <item>LONGTERM_PSDS_SERVER_1=https://path1.xtracloud.net/xtra3grcej.bin</item>
+        <item>LONGTERM_PSDS_SERVER_2=https://path2.xtracloud.net/xtra3grcej.bin</item>
+        <item>LONGTERM_PSDS_SERVER_3=https://path3.xtracloud.net/xtra3grcej.bin</item>
+    </string-array>
+
+    <!-- Twisting the wrist twice opens the camera. The sensor is in sensors/Sensors.cpp. -->
+    <integer name="config_cameraLaunchGestureSensorType">65540</integer>
+    <string name="config_cameraLaunchGestureSensorStringType" translatable="false">com.motorola.sensor.camera_activate</string>
+
+    <!-- Brightness of the panel, and how bright it should be for the light around it, from
+         LineageOS's device tree for the stock kernel. Automatic brightness needs all four lists. -->
+    <item name="config_screenBrightnessSettingMinimumFloat" format="float" type="dimen">0.03418803</item>
+    <item name="config_screenBrightnessSettingDefaultFloat" format="float" type="dimen">0.38188976</item>
+    <item name="config_screenBrightnessDimFloat" format="float" type="dimen">0.03418803</item>
+    <integer-array name="config_autoBrightnessLevels">
+        <item>2</item>
+        <item>4</item>
+        <item>5</item>
+        <item>10</item>
+        <item>40</item>
+        <item>100</item>
+        <item>325</item>
+        <item>1250</item>
+        <item>3500</item>
+        <item>5500</item>
+        <item>10000</item>
+        <item>50000</item>
+        <item>100000</item>
+    </integer-array>
+    <array name="config_autoBrightnessDisplayValuesNits">
+        <item>1.5</item>
+        <item>3.6</item>
+        <item>5.1</item>
+        <item>6.2</item>
+        <item>12.3</item>
+        <item>42</item>
+        <item>49</item>
+        <item>67</item>
+        <item>99</item>
+        <item>167</item>
+        <item>257</item>
+        <item>360</item>
+        <item>411</item>
+        <item>514</item>
+    </array>
+    <integer-array name="config_screenBrightnessBacklight">
+        <item>9</item>
+        <item>26</item>
+        <item>34</item>
+        <item>36</item>
+        <item>52</item>
+        <item>95</item>
+        <item>102</item>
+        <item>118</item>
+        <item>141</item>
+        <item>175</item>
+        <item>219</item>
+        <item>233</item>
+        <item>241</item>
+        <item>255</item>
+    </integer-array>
+    <array name="config_screenBrightnessNits">
+        <item>1.5</item>
+        <item>3.6</item>
+        <item>5.1</item>
+        <item>6.2</item>
+        <item>12.3</item>
+        <item>42</item>
+        <item>49</item>
+        <item>67</item>
+        <item>99</item>
+        <item>167</item>
+        <item>257</item>
+        <item>360</item>
+        <item>411</item>
+        <item>514</item>
+    </array>
+</resources>

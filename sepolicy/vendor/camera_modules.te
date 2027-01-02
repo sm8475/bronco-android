@@ -1,0 +1,6 @@
+# Reports when the cameras are there.
+bronco_script(camera_modules)
+allow camera_modules device:dir r_dir_perms;
+allow camera_modules { video_device media_device }:chr_file getattr;
+set_prop(camera_modules, vendor_bronco_prop)
+allow camera_modules sysfs_camera_full_res:file w_file_perms;

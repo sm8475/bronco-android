@@ -1,0 +1,413 @@
+Subject: [PATCH] android: zoom with the single pixels of the sensor
+
+From 2x on, let the sensor send only its middle, in full resolution, if there is
+enough light. Exposure, white balance and focus go on from where they were.
+
+The shift of the phase detection pixels, black level and lens shading follow the
+part of the sensor that is read.
+
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index 87ec6bf..0a5127c 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -138,17 +138,18 @@ struct ModuleInfo {
+ 	float aperture;
+ 	float pixelPitch; /* um */
+ 	bool autoFocus;
++	bool centreMode; /* the middle of the sensor in single pixels */
+ };
+ 
+ const std::map<std::string, ModuleInfo> moduleInfos = {
+-	{ "ov50a", { 5.6f, 1.8f, 2.0f, true } },
+-	{ "hi1336", { 1.7f, 2.2f, 1.12f, true } },
+-	{ "ov32b40", { 3.5f, 2.5f, 1.4f, false } },
++	{ "ov50a", { 5.6f, 1.8f, 2.0f, true, true } },
++	{ "hi1336", { 1.7f, 2.2f, 1.12f, true, false } },
++	{ "ov32b40", { 3.5f, 2.5f, 1.4f, false, false } },
+ };
+ 
+ const ModuleInfo &moduleInfo(const Camera *camera)
+ {
+-	static const ModuleInfo unknown{ 1.0f, 2.0f, 1.0f, false };
++	static const ModuleInfo unknown{ 1.0f, 2.0f, 1.0f, false, false };
+ 	const auto it = moduleInfos.find(
+ 		std::string{ camera->properties().get(properties::Model).value_or("") });
+ 
+@@ -511,6 +512,13 @@ bool CameraCapabilities::hasAutoFocus() const
+ 	return moduleInfo(camera_.get()).autoFocus;
+ }
+ 
++Rectangle CameraCapabilities::centreCrop() const
++{
++	if (!moduleInfo(camera_.get()).centreMode || rawSize_.isNull())
++		return {};
++	return rawSize_.centeredTo(Rectangle{ rawSize_ * 2 }.center());
++}
++
+ bool CameraCapabilities::hasFlash() const
+ {
+ 	return facing_ == CAMERA_FACING_BACK && FlashLed::present();
+diff --git a/src/android/camera_capabilities.h b/src/android/camera_capabilities.h
+index 6199898..54d28a0 100644
+--- a/src/android/camera_capabilities.h
++++ b/src/android/camera_capabilities.h
+@@ -55,6 +55,8 @@ public:
+ 	const libcamera::Size &fullPhotoSize() const { return fullPhotoSize_; }
+ 	/* Picture of the sensor that has at least the size of the source, or null */
+ 	const libcamera::Size &rawSize() const { return rawSize_; }
++	/* The middle of the sensor, which a mode reads in single pixels, or null */
++	libcamera::Rectangle centreCrop() const;
+ 	const libcamera::PixelFormat &rawFormat() const { return rawFormat_; }
+ 	bool hasAutoFocus() const;
+ 	bool hasFlash() const;
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index 275dbcb..fd62f29 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -557,6 +557,7 @@ int CameraDevice::addSourceStreams(camera3_stream_configuration_t *stream_list,
+ 	}
+ 	appHasRaw_ = rawStreams;
+ 	appHasPhotos_ = jpegStreams;
++	centre_ = false;
+ 	addSource(config, size);
+ 
+ 	for (unsigned int i = 0; i < stream_list->num_streams; ++i) {
+@@ -655,6 +656,44 @@ void CameraDevice::updateSourcePools(const CameraConfiguration &config)
+ 		rawPool_ = nullptr;
+ }
+ 
++/*
++ * Single pixels need up to this much more gain than four that are joined.
++ * Without that, pictures would take longer and be blurred by the hand.
++ */
++bool CameraDevice::canUseSinglePixels() const
++{
++	constexpr float kMoreGain = 2.7f;
++	const auto gain = camera_->controls().find(&controls::AnalogueGain);
++	return gain != camera_->controls().end() &&
++	       lastGain_ * (centre_ ? 1.0f : kMoreGain) <=
++		       gain->second.max().get<float>() * (centre_ ? 1.0f : 0.8f);
++}
++
++/* Whether the zoom shows no more than the middle of the sensor */
++bool CameraDevice::wantsCentre(const Camera3RequestDescriptor &descriptor) const
++{
++	if (appHasRaw_ || capabilities_.centreCrop().isNull())
++		return false;
++
++	/* The change takes a moment, which would be seen in a video. */
++	camera_metadata_ro_entry_t entry;
++	const CameraMetadata &settings = descriptor.settings_;
++	if (!settings.isValid() || flash_.busy() ||
++	    (settings.getEntry(ANDROID_CONTROL_CAPTURE_INTENT, &entry) &&
++	     entry.data.u8[0] == ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD))
++		return centre_;
++
++	if (!settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry))
++		return false;
++	const Size &size = capabilities_.sourceSize();
++	const Rectangle area = sourceArea(size, size, true);
++	const Rectangle region(entry.data.i32[0], entry.data.i32[1],
++			       entry.data.i32[2], entry.data.i32[3]);
++	/* A few pixels may be missing at the edge. */
++	const Rectangle allowed(area.x - 8, area.y - 8, area.width + 16, area.height + 16);
++	return region.boundedTo(allowed) == region && canUseSinglePixels();
++}
++
+ /* Whether a request has a photo that needs all pixels of the sensor */
+ bool CameraDevice::wantsFullSource(const Camera3RequestDescriptor &descriptor)
+ {
+@@ -666,14 +705,7 @@ bool CameraDevice::wantsFullSource(const Camera3RequestDescriptor &descriptor)
+ 	if (capabilities_.fullPhotoSize().isNull() || flash_.busy())
+ 		return false;
+ 
+-	/*
+-	 * Single pixels need up to this much more gain than four that are joined.
+-	 * Without that, pictures would take longer and be blurred by the hand.
+-	 */
+-	constexpr float kMoreGain = 2.7f;
+-	const auto gain = camera_->controls().find(&controls::AnalogueGain);
+-	if (gain == camera_->controls().end() ||
+-	    lastGain_ * kMoreGain > gain->second.max().get<float>())
++	if (!canUseSinglePixels())
+ 		return false;
+ 
+ 	return std::any_of(descriptor.buffers_.begin(), descriptor.buffers_.end(), [&](const auto &b) {
+@@ -706,7 +738,8 @@ int CameraDevice::selectSource(const Camera3RequestDescriptor &descriptor)
+ 
+ 	const Size size = full ? capabilities_.fullSize()
+ 			: !fastSize.isNull() ? fastSize : capabilities_.sourceSize();
+-	if (config_->at(0).size == size)
++	const bool centre = size == capabilities_.sourceSize() && wantsCentre(descriptor);
++	if (config_->at(0).size == size && centre == centre_)
+ 		return 0;
+ 
+ 	/*
+@@ -728,11 +761,18 @@ int CameraDevice::selectSource(const Camera3RequestDescriptor &descriptor)
+ 	addSource(config.get(), size);
+ 	if (!validSource(config.get(), size))
+ 		return -EINVAL;
++	if (centre) {
++		config->sensorConfig.emplace();
++		config->sensorConfig->bitDepth = 10;
++		config->sensorConfig->analogCrop = capabilities_.centreCrop();
++		config->sensorConfig->outputSize = capabilities_.rawSize();
++	}
+ 
+ 	int ret = camera_->configure(config.get());
+ 	if (ret)
+ 		return ret;
+ 
++	centre_ = centre;
+ 	config_ = std::move(config);
+ 	updateSourcePools(*config_);
+ 	for (CameraStream &stream : streams_) {
+@@ -771,7 +811,8 @@ bool CameraDevice::wantsHalfSource(const Camera3RequestDescriptor &descriptor) c
+ 		if (s->format == HAL_PIXEL_FORMAT_BLOB)
+ 			return false;
+ 		const SourceCrop crop = sourceCrop(descriptor.settings_, capabilities_.sourceSize(),
+-						   half, { s->width, s->height });
++						   half, { s->width, s->height },
++						   descriptor.sourceCentre_);
+ 		return crop.source.width >= crop.place.width &&
+ 		       crop.source.height >= crop.place.height;
+ 	});
+@@ -789,6 +830,7 @@ int CameraDevice::addSource(Camera3RequestDescriptor *descriptor)
+ 	}
+ 	descriptor->sourceSize_ = cfg.size;
+ 	descriptor->sourceStride_ = cfg.stride;
++	descriptor->sourceCentre_ = centre_;
+ 
+ 	int ret = descriptor->request_->addBuffer(cfg.stream(), descriptor->sourceBuffer_.get());
+ 	if (ret || !rawPool_)
+@@ -1371,8 +1413,8 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ 				window = Rectangle(r[0], r[1], r[2] - r[0], r[3] - r[1]);
+ 		}
+ 		const Size &source = config_->at(0).size;
+-		if (!window.isNull() && source != capabilities_.sourceSize()) {
+-			const Rectangle area = sourceArea(capabilities_.sourceSize(), source);
++		if (!window.isNull() && (centre_ || source != capabilities_.sourceSize())) {
++			const Rectangle area = sourceArea(capabilities_.sourceSize(), source, centre_);
+ 			window = window.boundedTo(area).translatedBy(-area.topLeft());
+ 			window.scaleBy(source, area.size());
+ 		}
+diff --git a/src/android/camera_device.h b/src/android/camera_device.h
+index 62d95e3..ef47323 100644
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -106,6 +106,8 @@ private:
+ 	int processControls(Camera3RequestDescriptor *descriptor);
+ 	int selectSource(const Camera3RequestDescriptor &descriptor);
+ 	bool wantsFullSource(const Camera3RequestDescriptor &descriptor);
++	bool wantsCentre(const Camera3RequestDescriptor &descriptor) const;
++	bool canUseSinglePixels() const;
+ 	bool wantsHalfSource(const Camera3RequestDescriptor &descriptor) const;
+ 	int addSource(Camera3RequestDescriptor *descriptor);
+ 	int queue(std::unique_ptr<Camera3RequestDescriptor> descriptor);
+@@ -163,6 +165,8 @@ private:
+ 	std::deque<RecentSource> recentSources_;
+ 	/* That of the latest picture which was not of the whole sensor */
+ 	double lastGain_ = 0;
++	/* The source is the middle of the sensor */
++	bool centre_ = false;
+ 	/* Lens positions for the whole of the scene to be sharp, as of that picture */
+ 	std::vector<int32_t> focusStack_;
+ 	/* Pictures of the whole sensor since the last change of the lens position */
+diff --git a/src/android/camera_request.h b/src/android/camera_request.h
+index e66e383..acbad58 100644
+--- a/src/android/camera_request.h
++++ b/src/android/camera_request.h
+@@ -94,6 +94,7 @@ public:
+ 	/* Its size, which may change from one request to the next */
+ 	libcamera::Size sourceSize_;
+ 	unsigned int sourceStride_ = 0;
++	bool sourceCentre_ = false;	/* the middle of the sensor, for zoom */
+ 	/* Taken for a photo that follows. The framework does not know of it. */
+ 	bool internal_ = false;
+ 	/* The photo that is delivered after the rest, while in progress */
+diff --git a/src/android/jpeg/post_processor_jpeg.cpp b/src/android/jpeg/post_processor_jpeg.cpp
+index f07b0cc..d1f22ed 100644
+--- a/src/android/jpeg/post_processor_jpeg.cpp
++++ b/src/android/jpeg/post_processor_jpeg.cpp
+@@ -157,7 +157,8 @@ PostProcessorJpeg::scaleSource(Camera3RequestDescriptor::StreamBuffer *streamBuf
+ 
+ 	const SourceCrop crop = sourceCrop(streamBuffer->request->settings_,
+ 					   cameraDevice_->capabilities()->sourceSize(),
+-					   sourceSize, streamSize_);
++					   sourceSize, streamSize_,
++					   streamBuffer->request->sourceCentre_);
+ 	const ControlList &metadata = streamBuffer->request->request_->metadata();
+ 	/* Digital gain raises noise by its whole factor, the sensor's by the root. */
+ 	const float digitalGain = metadata.get(controls::DigitalGain).value_or(1.0f);
+diff --git a/src/android/yuv/post_processor_rgb.cpp b/src/android/yuv/post_processor_rgb.cpp
+index 29519b2..7938122 100644
+--- a/src/android/yuv/post_processor_rgb.cpp
++++ b/src/android/yuv/post_processor_rgb.cpp
+@@ -22,13 +22,14 @@ using namespace libcamera;
+ 
+ LOG_DEFINE_CATEGORY(RGBPost)
+ 
+-Rectangle sourceArea(const Size &full, const Size &source)
++Rectangle sourceArea(const Size &full, const Size &source, bool centre)
+ {
+-	return full.boundedToAspectRatio(source).centeredTo(Rectangle{ full }.center());
++	const Size area = full.boundedToAspectRatio(source);
++	return (centre ? area / 2 : area).centeredTo(Rectangle{ full }.center());
+ }
+ 
+ SourceCrop sourceCrop(const CameraMetadata &settings, const Size &full,
+-		      const Size &source, const Size &output)
++		      const Size &source, const Size &output, bool centre)
+ {
+ 	Rectangle crop{ full };
+ 
+@@ -47,7 +48,7 @@ SourceCrop sourceCrop(const CameraMetadata &settings, const Size &full,
+ 	const Size shape = crop.size().boundedToAspectRatio(output);
+ 	crop = shape.centeredTo(crop.center());
+ 
+-	const Rectangle area = sourceArea(full, source);
++	const Rectangle area = sourceArea(full, source, centre);
+ 	const Rectangle shown = crop.boundedTo(area);
+ 	SourceCrop result{ Rectangle{ source }, Rectangle{ output } };
+ 
+@@ -160,7 +161,8 @@ bool PostProcessorRgb::convertOnGpu(Camera3RequestDescriptor::StreamBuffer *stre
+ void PostProcessorRgb::process(Camera3RequestDescriptor::StreamBuffer *streamBuffer)
+ {
+ 	const SourceCrop crop = sourceCrop(streamBuffer->request->settings_, full_,
+-					   streamBuffer->request->sourceSize_, size_);
++					   streamBuffer->request->sourceSize_, size_,
++					   streamBuffer->request->sourceCentre_);
+ 	if (convertOnGpu(streamBuffer, crop)) {
+ 		processComplete.emit(streamBuffer, PostProcessor::Status::Success);
+ 		return;
+diff --git a/src/android/yuv/post_processor_rgb.h b/src/android/yuv/post_processor_rgb.h
+index 84303d9..9445365 100644
+--- a/src/android/yuv/post_processor_rgb.h
++++ b/src/android/yuv/post_processor_rgb.h
+@@ -17,7 +17,7 @@
+  * the middle of it, as wide or as high as the full one.
+  */
+ libcamera::Rectangle sourceArea(const libcamera::Size &full,
+-				const libcamera::Size &source);
++				const libcamera::Size &source, bool centre);
+ 
+ /*
+  * The part of the source that a stream shows: the crop region of the request,
+@@ -31,7 +31,7 @@ struct SourceCrop {
+ 
+ SourceCrop sourceCrop(const CameraMetadata &settings,
+ 		      const libcamera::Size &full, const libcamera::Size &source,
+-		      const libcamera::Size &output);
++		      const libcamera::Size &output, bool centre);
+ 
+ /* Crop and scale to \a output, with black where the source has nothing. */
+ int scaleSource(const uint8_t *source, int stride, const SourceCrop &crop,
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index 8f90ecd..78c10bc 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -196,7 +196,12 @@ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 		rest_ = std::clamp(tuningRest_, min_, max_);
+ 	step_ = std::max((max_ - min_) / kSteps, 1);
+ 
+-	phase_.configure(tuningSlope_, tuningOffset_, min_, max_);
++	/* Samples of single pixels are closer together, so the same shift has more. */
++	const IPACameraSensorInfo &info = context.sensorInfo;
++	const double closer = readoutSize(info) == info.outputSize
++				      ? 1.0
++				      : static_cast<double>(info.activeArea.width) / info.analogCrop.width;
++	phase_.configure(tuningSlope_ * closer, tuningOffset_, min_, max_);
+ 	phased_ = false;
+ 	checked_ = false;
+ 	readAt_ = -1;
+diff --git a/src/ipa/softisp/algorithms/agc.cpp b/src/ipa/softisp/algorithms/agc.cpp
+index b65582c..c5d16ae 100644
+--- a/src/ipa/softisp/algorithms/agc.cpp
++++ b/src/ipa/softisp/algorithms/agc.cpp
+@@ -75,7 +75,7 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ 
+ int Agc::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+-	const auto it = sensitivities_.find(context.sensorInfo.outputSize);
++	const auto it = sensitivities_.find(readoutSize(context.sensorInfo));
+ 	context.configuration.sensitivity = it != sensitivities_.end() ? it->second : 1.0;
+ 	measured_ = 0;
+ 
+diff --git a/src/ipa/softisp/algorithms/blc.cpp b/src/ipa/softisp/algorithms/blc.cpp
+index 66dffc0..3d4e19b 100644
+--- a/src/ipa/softisp/algorithms/blc.cpp
++++ b/src/ipa/softisp/algorithms/blc.cpp
+@@ -73,7 +73,7 @@ int BlackLevel::configure(IPAContext &context,
+ 	context.activeState.blc.level =
+ 		context.configuration.black.level.value_or(16);
+ 
+-	const auto it = corrections_.find(context.sensorInfo.outputSize);
++	const auto it = corrections_.find(readoutSize(context.sensorInfo));
+ 	correction_ = it != corrections_.end() ? it->second : RGB<double>(0.0);
+ 
+ 	return 0;
+diff --git a/src/ipa/softisp/algorithms/lsc.cpp b/src/ipa/softisp/algorithms/lsc.cpp
+index 0db1947..848ef59 100644
+--- a/src/ipa/softisp/algorithms/lsc.cpp
++++ b/src/ipa/softisp/algorithms/lsc.cpp
+@@ -51,8 +51,12 @@ int Lsc::configure(IPAContext &context,
+ 	 */
+ 	const Size full = context.sensorInfo.activeArea.size();
+ 	const Size output = context.sensorInfo.outputSize;
++	const Size crop = context.sensorInfo.analogCrop.size();
+ 	coverage_ = { 1.0, 1.0 };
+-	if (!output.isNull() && full.width >= output.width &&
++	if (!crop.isNull() && crop < full) {
++		coverage_ = { static_cast<double>(crop.width) / full.width,
++			      static_cast<double>(crop.height) / full.height };
++	} else if (!output.isNull() && full.width >= output.width &&
+ 	    full.height >= output.height) {
+ 		const unsigned int binning = std::min(full.width / output.width,
+ 						      full.height / output.height);
+diff --git a/src/ipa/softisp/ipa_context.h b/src/ipa/softisp/ipa_context.h
+index ec23ee1..2fde3c9 100644
+--- a/src/ipa/softisp/ipa_context.h
++++ b/src/ipa/softisp/ipa_context.h
+@@ -31,6 +31,16 @@ namespace libcamera {
+ 
+ namespace ipa::softisp {
+ 
++/*
++ * The size that tells how pixels are joined. A part of the sensor at full
++ * resolution is like all of it.
++ */
++inline Size readoutSize(const IPACameraSensorInfo &info)
++{
++	const Size crop = info.analogCrop.size();
++	return crop == info.outputSize ? info.activeArea.size() : info.outputSize;
++}
++
+ struct IPASessionConfiguration {
+ 	ipa::agc::Session agc;
+ 	/* How bright pictures of this sensor mode are, compared to the others */
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 76dd3c4..66b0cc7 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1773,6 +1773,21 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/* The size alone does not tell a part of the sensor from joined pixels. */
++	if (config->sensorConfig) {
++		Rectangle crop = config->sensorConfig->analogCrop;
++		ret = data->sensor_->device()->setSelection(data->sensor_->imageStream(),
++							    V4L2_SEL_TGT_CROP, &crop);
++		if (ret < 0)
++			return ret;
++		if (crop != config->sensorConfig->analogCrop) {
++			LOG(SimplePipeline, Error)
++				<< "The sensor cannot crop to "
++				<< config->sensorConfig->analogCrop << ", only to " << crop;
++			return -EINVAL;
++		}
++	}
++
+ 	IPACameraSensorInfo sensorInfo;
+ 	ret = data->sensor_->sensorInfo(&sensorInfo);
+ 	if (ret)

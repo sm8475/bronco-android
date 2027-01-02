@@ -1,0 +1,56 @@
+// The Vulkan driver and the camera library. build.sh puts them into out/.
+cc_defaults {
+    name: "bronco_prebuilt",
+    vendor: true,
+    compile_multilib: "64",
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}
+
+cc_prebuilt_library_shared {
+    name: "vulkan.freedreno",
+    defaults: ["bronco_prebuilt"],
+    srcs: ["out/vulkan.freedreno.so"],
+    relative_install_path: "hw",
+    shared_libs: ["libhardware", "liblog", "libnativewindow", "libsync", "libz"],
+}
+
+cc_prebuilt_library_shared {
+    name: "libc++_shared_bronco",
+    stem: "libc++_shared",
+    defaults: ["bronco_prebuilt"],
+    srcs: ["out/libc++_shared.so"],
+}
+
+cc_prebuilt_library_shared {
+    name: "libcamera-base",
+    defaults: ["bronco_prebuilt"],
+    srcs: ["out/libcamera-base.so"],
+    shared_libs: ["libc++_shared_bronco"],
+}
+
+cc_prebuilt_library_shared {
+    name: "libcamera_bronco",
+    stem: "libcamera",
+    defaults: ["bronco_prebuilt"],
+    srcs: ["out/libcamera.so"],
+    shared_libs: ["libEGL", "libGLESv2", "libc++_shared_bronco", "libcamera-base", "libcrypto", "libnativewindow"],
+}
+
+cc_prebuilt_library_shared {
+    name: "libcamera-hal",
+    defaults: ["bronco_prebuilt"],
+    srcs: ["out/libcamera-hal.so"],
+    shared_libs: ["libc++_shared_bronco", "libcamera-base", "libcamera_bronco", "libexif", "libjpeg", "libyuv"],
+    required: ["ipa_softisp"],
+}
+
+cc_prebuilt_library_shared {
+    name: "ipa_softisp",
+    defaults: ["bronco_prebuilt"],
+    srcs: ["out/ipa_softisp.so"],
+    relative_install_path: "libcamera/ipa",
+    shared_libs: ["libc++_shared_bronco", "libcamera-base", "libcamera_bronco"],
+}

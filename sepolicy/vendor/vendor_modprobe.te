@@ -1,0 +1,2 @@
+# cfg80211 makes a key ring for its regulatory database
+allow vendor_modprobe self:key write;

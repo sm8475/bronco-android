@@ -1,0 +1,34 @@
+sh_binary {
+    name: "audio-modules",
+    vendor: true,
+    src: "audio-modules.sh",
+    filename: "audio-modules",
+    init_rc: ["audio-bronco.rc"],
+}
+
+cc_binary {
+    name: "speaker-calibration",
+    vendor: true,
+    srcs: ["speaker-calibration.cpp"],
+    generated_headers: ["bronco_audio_controls_header"],
+    shared_libs: [
+        "libbase",
+        "liblog",
+        "libtinyalsav2",
+    ],
+}
+
+python_binary_host {
+    name: "bronco_audio_controls",
+    main: "audio-controls.py",
+    srcs: ["audio-controls.py"],
+}
+
+// The mixer settings for the audio service, from the profile that Linux uses
+genrule {
+    name: "bronco_audio_controls_header",
+    tools: ["bronco_audio_controls"],
+    srcs: ["motorola-bronco.conf", "HiFi.conf"],
+    out: ["BroncoControls.h"],
+    cmd: "$(location bronco_audio_controls) $(location motorola-bronco.conf) $(location HiFi.conf) > $(out)",
+}

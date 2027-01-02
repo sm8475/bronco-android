@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+system                          /system     ext4   ro,barrier=1                                 wait,slotselect,logical,first_stage_mount
+system_ext                      /system_ext ext4   ro,barrier=1                                 wait,slotselect,logical,first_stage_mount
+product                         /product    ext4   ro,barrier=1                                 wait,slotselect,logical,first_stage_mount
+vendor                          /vendor     erofs  ro                                           wait,slotselect,logical,first_stage_mount
+/dev/block/by-name/metadata     /metadata   ext4   noatime,nosuid,nodev,discard                 wait,check,formattable,first_stage_mount
+/dev/block/by-name/userdata     /data       f2fs   noatime,nosuid,nodev,discard,inlinecrypt,reserve_root=32768,resgid=1065 latemount,wait,check,formattable,fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized,quota,reservedsize=128M,sysfs_path=/sys/devices/platform/soc@0/1d84000.ufshc
+/dev/block/by-name/misc         /misc       emmc   defaults                                     defaults

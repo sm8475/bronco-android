@@ -1,0 +1,33 @@
+Subject: [PATCH] android: report the real sensitivity
+
+The limit was fixed at 2400, and photos taken with more gain said 2400 too.
+
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index 0a5127c..837b5a8 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -1460,6 +1460,11 @@ int CameraCapabilities::initializeStaticMetadata()
+ 	int32_t sensitivityRange[] = {
+ 		32, 2400,
+ 	};
++	const auto gainInfo = controlsInfo.find(&controls::AnalogueGain);
++	if (gainInfo != controlsInfo.end())
++		sensitivityRange[1] = std::max<int32_t>(
++			sensitivityRange[1],
++			std::lround(gainInfo->second.max().get<float>() * 100));
+ 	staticMetadata_->addEntry(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE,
+ 				  sensitivityRange);
+ 
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index 8d6c9ec..5c3312a 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -2455,7 +2455,7 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
+ 	const auto &gain = metadata.get(controls::AnalogueGain);
+ 	if (gain)
+ 		resultMetadata->addEntry(ANDROID_SENSOR_SENSITIVITY,
+-					 std::clamp<int32_t>(std::lround(*gain * 100), 32, 2400));
++					 std::max<int32_t>(std::lround(*gain * 100), 32));
+ 
+ 	if (appHasRaw_)
+ 		resultMetadata->addEntry(ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST,

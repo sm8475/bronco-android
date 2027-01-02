@@ -1,0 +1,11 @@
+genfscon proc /sys/vm/swappiness                             u:object_r:proc_swappiness:s0
+genfscon proc /sys/kernel/firmware_config                      u:object_r:proc_firmware_config:s0
+genfscon sysfs /power/pm_wakeup_irq                           u:object_r:sysfs_wakeup_reasons:s0
+genfscon sysfs /bus/platform/drivers/gpio-aggregator            u:object_r:sysfs_gpio_aggregator:s0
+genfscon sysfs /class/remoteproc                               u:object_r:sysfs_remoteproc:s0
+genfscon sysfs /module/ath11k/parameters/wow_sleep             u:object_r:sysfs_wow_sleep:s0
+genfscon sysfs /module/bronco_cam/parameters/full_res           u:object_r:sysfs_camera_full_res:s0
+genfscon sysfs /class/backlight                                u:object_r:sysfs_backlight:s0
+genfscon sysfs /module/firmware_class/parameters/path           u:object_r:sysfs_firmware_path:s0
+# Labelled by the kernel, so that video-modules can read it before ueventd has handled the new devices
+genfscon sysfs /devices/platform/soc@0/aa00000.video-codec/video4linux u:object_r:sysfs_video:s0

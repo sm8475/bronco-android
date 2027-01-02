@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: CC0-1.0
+# Android camera numbers. The depth camera is not listed, so it is not offered.
+cameras:
+  "/base/soc@0/cci@ac15000/i2c-bus@0/camera@10":
+    location: back
+    rotation: 90
+    id: 0
+
+  "/base/soc@0/cci@ac16000/i2c-bus@1/camera@10":
+    location: front
+    rotation: 270
+    id: 1
+
+  "/base/soc@0/cci@ac16000/i2c-bus@0/camera@20":
+    location: back
+    rotation: 90
+    id: 2

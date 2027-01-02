@@ -1,0 +1,5 @@
+allow bronco_module_loader self:capability sys_module;
+allow bronco_module_loader vendor_file:system module_load;
+allow bronco_module_loader sysfs_type:dir r_dir_perms;
+allow bronco_module_loader sysfs:file r_file_perms;
+allow bronco_module_loader sysfs:lnk_file r_file_perms;

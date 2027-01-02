@@ -1,0 +1,21 @@
+on property:init.svc.vendor.modules=stopped
+    start video-modules
+
+# Android waits for the codec service, so it also starts when there is no decoder.
+on property:vendor.bronco.video=*
+    start android-hardware-media-c2-v4l2-hal
+
+service video-modules /vendor/bin/video-modules
+    user root
+    group root
+    disabled
+    oneshot
+
+service android-hardware-media-c2-v4l2-hal /vendor/bin/hw/android.hardware.media.c2-service-v4l2
+    override
+    class hal
+    disabled
+    user mediacodec
+    group camera mediadrm drmrpc
+    ioprio rt 4
+    task_profiles ProcessCapacityHigh

@@ -1,0 +1,34 @@
+# Devices of this phone, on top of the system's own rules.
+/dev/media*               0660   cameraserver camera
+/dev/video*               0660   cameraserver camera
+/dev/v4l-subdev*          0660   cameraserver camera
+# libcamera opens the heap for writing.
+/dev/dma_heap/system      0664   system       camera
+/dev/fastrpc-adsp         0660   system       system
+/dev/fastrpc-sdsp         0660   system       system
+# The key services reach the secure world through these.
+/dev/qseecom              0660   system       drmrpc
+/dev/dma_heap/qcom,qseecom 0440  system       drmrpc
+/dev/dma_heap/qcom,qseecom-ta 0440 system     drmrpc
+# Power and reset of the fingerprint sensor, and the light under the finger
+/dev/esfp0                0660   system       system
+/dev/rfkill               0660   root         bluetooth
+# The bus of the NFC chip, and a GPIO chip with only its two pins
+/dev/i2c-1                0660   nfc          nfc
+/dev/gpiochip7            0660   nfc          nfc
+
+# The composer sets the panel brightness.
+/sys/class/backlight/ae94000.dsi.0   brightness   0644   system   graphics
+/sys/class/backlight/ae94000.dsi.0   bl_power     0644   system   graphics
+# The flash light: only its steady brightness, never the strobe.
+/sys/class/leds/white:flash          brightness   0644   cameraserver camera
+# The factory calibration of the cameras, which the kernel only lets us read.
+/sys/bus/i2c/devices/2-0050          eeprom       0400   cameraserver camera
+/sys/bus/i2c/devices/4-0050          eeprom       0400   cameraserver camera
+/sys/bus/i2c/devices/5-0051          eeprom       0400   cameraserver camera
+# The power service switches double tap to wake.
+/sys/bus/spi/devices/spi0.0          double_tap_wake 0644 system  system
+# The sensor service gets presses on the fingerprint sensor with the screen off.
+/sys/bus/spi/devices/spi0.0          udfps_enabled 0644 system  system
+/sys/bus/spi/devices/spi0.0          udfps_pressed 0444 system  system
+/sys/bus/mipi-dsi/devices/ae94000.dsi.0 finger_light 0644 system  system

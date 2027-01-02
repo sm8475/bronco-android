@@ -1,0 +1,11 @@
+# Keeps the difference between the PMIC's counter and the real time.
+type bronco_clock, domain;
+type bronco_clock_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(bronco_clock)
+
+allow bronco_clock self:capability sys_time;
+allow bronco_clock sysfs_rtc:dir r_dir_perms;
+allow bronco_clock sysfs_rtc:file r_file_perms;
+allow bronco_clock vendor_clock_data_file:dir rw_dir_perms;
+allow bronco_clock vendor_clock_data_file:file create_file_perms;
+allow bronco_clock kmsg_device:chr_file w_file_perms;

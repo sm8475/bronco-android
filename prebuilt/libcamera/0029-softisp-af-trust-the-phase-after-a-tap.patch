@@ -1,0 +1,86 @@
+Subject: [PATCH] softisp: af: trust the phase after a tap
+
+Contrast had the last word, and a hand or a moving scene leads it astray. The phase
+is exact enough now: the mean of four frames tells where to rest.
+
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index 4c025c3..414fad7 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -56,6 +56,8 @@ constexpr double kPhaseNearSmooth = 0.03;
+ constexpr double kPhaseFarSmooth = 0.05;
+ /* A smaller error shows in the average of so many frames, and is worth a small move. */
+ constexpr unsigned int kPhaseRest = 15;
++/* So many frames tell where to rest after a tap. */
++constexpr unsigned int kPhaseLook = 4;
+ /* Go this much of the way. The rest is measured better from there. */
+ constexpr double kPhaseShare = 0.9;
+ /* The same as kPhaseAway for videos, where a needless move is worse than a late one */
+@@ -207,7 +209,6 @@ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 				      : static_cast<double>(info.activeArea.width) / info.analogCrop.width;
+ 	phase_.configure(tuningSlope_ * closer, tuningOffset_, min_, max_);
+ 	phased_ = false;
+-	checked_ = false;
+ 	readAt_ = -1;
+ 	unclear_ = 0;
+ 	away_ = 0;
+@@ -620,10 +621,6 @@ bool Af::track(IPAContext &context, uint32_t frame, const SwIspStats *stats)
+ 		return false;
+ 	if (glide(context, frame))
+ 		return true;
+-	if (stats->phaseCells_ > 1)
+-		checked_ = false;
+-	if (checked_)
+-		return false;
+ 	/* Nothing new, or the lens moved during that frame */
+ 	if (!stats->phaseCells_)
+ 		return unclear();
+@@ -708,14 +705,22 @@ bool Af::track(IPAContext &context, uint32_t frame, const SwIspStats *stats)
+ 			arrive(context);
+ 			return true;
+ 		}
+-		if (readAt_ == *position && readings_.size() == 1) {
+-			doubt();
+-			checked_ = true;
+-			startCheck(context, frame);
++		/* An area that was asked for is looked at longer. */
++		rested_++;
++		drift_ += (way - drift_) / rested_;
++		if (rested_ < kPhaseLook)
++			return true;
++		const int32_t rest = std::lround(drift_);
++		arrive(context);
++		if (std::abs(rest) > range * kPhaseNear / 3) {
++			context.activeState.af.focus = std::clamp(*position + rest, min_, max_);
++			go(context, frame, context.activeState.af.focus);
+ 		}
+ 		return true;
+ 	}
+ 
++	rested_ = 0;
++	drift_ = 0;
+ 	go(context, frame, next);
+ 	return true;
+ }
+@@ -789,7 +794,8 @@ void Af::queueRequest([[maybe_unused]] IPAContext &context,
+ 	}
+ 
+ 	if (changed || trigger) {
+-		checked_ = false;
++		rested_ = 0;
++		drift_ = 0;
+ 		goal_ = -1;
+ 	}
+ 
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+index e0a0a73..21a17c8 100644
+--- a/src/ipa/softisp/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -120,7 +120,6 @@ private:
+ 	 * An area that the app chose is a single cell, without others to compare
+ 	 * with. The phase shows the way there and contrast has the last word.
+ 	 */
+-	bool checked_ = false;
+ 	/* Where the lens was for the last readings, or -1 */
+ 	int32_t readAt_ = -1;
+ 	unsigned int rested_ = 0;

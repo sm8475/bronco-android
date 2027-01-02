@@ -1,0 +1,17 @@
+Subject: [PATCH] pipeline: simple: phase detection of the OV50A at 60 fps
+
+The 1920x1080 mode sends 1920x540 of these pixels. They lie as far apart on the
+sensor as in the 4096x3072 mode, so the same tuning applies.
+---
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 698c65a..6ccc33c 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -205,6 +205,7 @@ struct PhaseStream {
+ 
+ static const PhaseStream kPhaseStreams[] = {
+ 	{ "ov50a", { 4096, 3072 }, MEDIA_BUS_FMT_SRGGB10_1X10, { 2048, 768 }, 64 },
++	{ "ov50a", { 1920, 1080 }, MEDIA_BUS_FMT_SRGGB10_1X10, { 1920, 540 }, 64 },
+ };
+ 
+ struct SimpleFrameInfo {

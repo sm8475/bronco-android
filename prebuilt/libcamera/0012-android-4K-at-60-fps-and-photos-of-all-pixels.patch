@@ -1,0 +1,338 @@
+Subject: [PATCH] android: 4K at 60 fps and photos of all pixels
+
+Look for a sensor mode of 3840x2160 at 60 fps next to that of 1920x1080, and use
+the smallest one that the streams of the app fit into.
+
+Offer photos of the whole sensor under the pixel mode "maximum resolution", as
+Android wants it for sensors that join four pixels. Among the ordinary sizes apps
+would take it for each photo.
+---
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index 8973a4b..48d206d 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -636,27 +636,33 @@ int CameraCapabilities::initializeSourceStream(CameraConfiguration *config)
+ 		if (config->validate() != CameraConfiguration::Invalid &&
+ 		    cfg.pixelFormat == formats::XBGR8888)
+ 			fullSize_ = cfg.size;
+-		fullSize = Size(fullSize.width / 2 - 8, fullSize.height / 2 - 8)
+-				   .alignedDownTo(8, 2);
++		fullSize = Size(fullSize.width / 2, fullSize.height / 2).alignedDownTo(8, 2);
+ 		cfg.size = fullSize;
+ 	}
+ 
+ 	/*
+-	 * A sensor mode of video size that is fast enough for 60 fps? Processing
+-	 * takes a few pixels at the edge, so 1080p would get a larger mode.
++	 * Sensor modes of video size that are fast enough for 60 fps. Processing
++	 * takes a few pixels at the edge, so the full size would get a larger mode.
++	 * The live view of a video may be 4:3.
+ 	 */
+-	cfg.pixelFormat = formats::XBGR8888;
+-	cfg.size = { 1912, 1072 };
+-	if (config->validate() != CameraConfiguration::Invalid &&
+-	    cfg.size.width >= 1880 && cfg.size.width <= 1920 &&
+-	    cfg.size.height >= 1060 && cfg.size.height <= 1080 &&
+-	    camera_->configure(config) == 0) {
++	for (const FastSource &fast : { FastSource{ { 1920, 1080 }, { 1920, 1200 } },
++					FastSource{ { 3840, 2160 }, { 3840, 2160 } } }) {
++		const Size &mode = fast.source;
++		cfg.pixelFormat = formats::XBGR8888;
++		cfg.size = Size(mode.width - 8, mode.height - 8);
++		if (config->validate() == CameraConfiguration::Invalid ||
++		    cfg.size.width + 40 < mode.width || cfg.size.width > mode.width ||
++		    cfg.size.height + 20 < mode.height || cfg.size.height > mode.height ||
++		    camera_->configure(config))
++			continue;
++
+ 		const auto limits = camera_->controls().find(&controls::FrameDurationLimits);
+ 		if (limits != camera_->controls().end() &&
+-		    limits->second.min().get<int64_t>() <= 16800)
+-			fastSize_ = cfg.size;
++		    limits->second.min().get<int64_t>() <= 16800) {
++			fastSources_.push_back({ cfg.size, fast.stream });
++			LOG(HAL, Info) << "Source for 60 fps: " << cfg.size;
++		}
+ 	}
+-	LOG(HAL, Info) << "Source for 60 fps: " << fastSize_;
+ 
+ 	cfg.size = fullSize;
+ 	cfg.pixelFormat = formats::XBGR8888;
+@@ -711,9 +717,8 @@ int CameraCapabilities::initializeSourceStream(CameraConfiguration *config)
+ 		for (int format : { HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED,
+ 				    HAL_PIXEL_FORMAT_YCbCr_420_888,
+ 				    HAL_PIXEL_FORMAT_BLOB }) {
+-			const bool fast = !fastSize_.isNull() &&
+-					  format != HAL_PIXEL_FORMAT_BLOB &&
+-					  size <= kMaxFastStream;
++			const bool fast = format != HAL_PIXEL_FORMAT_BLOB &&
++					  !fastSize(size).isNull();
+ 			streamConfigurations_.push_back({
+ 				size, format, fast ? int64_t(1e9 / 60) : minDuration,
+ 				maxFrameDuration_,
+@@ -723,21 +728,64 @@ int CameraCapabilities::initializeSourceStream(CameraConfiguration *config)
+ 
+ 	initializeRawStream(minDuration);
+ 
+-	Size maxJpegSize = sourceSize_;
+ 	if (!fullSize_.isNull()) {
+ 		fullPhotoSize_ = fullSize_.boundedToAspectRatio(sourceSize_).alignedDownTo(8, 4);
+-		maxJpegSize = fullPhotoSize_;
+-		/* The time that the sensor takes for one of them */
+-		streamConfigurations_.push_back({ fullPhotoSize_, HAL_PIXEL_FORMAT_BLOB,
+-						  int64_t(1e9 / 15), maxFrameDuration_ });
+ 		LOG(HAL, Info) << "Photos of the whole sensor: " << fullPhotoSize_;
+ 	}
+ 
+-	maxJpegBufferSize_ = maxJpegSize.width * maxJpegSize.height * 3 / 2;
++	/* Android works out that of the maximum resolution from it. */
++	maxJpegBufferSize_ = sourceSize_.width * sourceSize_.height * 3 / 2;
+ 
+ 	return 0;
+ }
+ 
++Size CameraCapabilities::fastSize(const Size &stream) const
++{
++	for (const FastSource &fast : fastSources_) {
++		if (stream.boundedTo(fast.stream) == stream)
++			return fast.source;
++	}
++
++	return {};
++}
++
++/*
++ * List the photos of the whole sensor apart from the other sizes, as Android wants
++ * it for sensors that join pixels. Apps get them with the pixel mode "maximum
++ * resolution", and take them for ordinary photos otherwise.
++ */
++void CameraCapabilities::initializeMaximumResolution()
++{
++	if (fullPhotoSize_.isNull())
++		return;
++
++	const int32_t width = fullPhotoSize_.width;
++	const int32_t height = fullPhotoSize_.height;
++	auto add = [&](uint32_t tag, const auto &value) {
++		staticMetadata_->addEntry(tag, value);
++		availableCharacteristicsKeys_.insert(tag);
++	};
++
++	add(ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION,
++	    std::array<int32_t, 2>{ width, height });
++	for (uint32_t tag : { ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION,
++			      ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION })
++		add(tag, std::array<int32_t, 4>{ 0, 0, width, height });
++	add(ANDROID_SENSOR_INFO_BINNING_FACTOR, std::array<int32_t, 2>{ 2, 2 });
++
++	add(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION,
++	    std::array<int32_t, 4>{ HAL_PIXEL_FORMAT_BLOB, width, height,
++				    ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION_OUTPUT });
++	/* The time that the sensor takes for one of them */
++	const std::array<int64_t, 4> duration{ HAL_PIXEL_FORMAT_BLOB, width, height,
++					       int64_t(1e9 / 15) };
++	add(ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS_MAXIMUM_RESOLUTION, duration);
++	add(ANDROID_SCALER_AVAILABLE_STALL_DURATIONS_MAXIMUM_RESOLUTION, duration);
++
++	availableRequestKeys_.insert(ANDROID_SENSOR_PIXEL_MODE);
++	availableResultKeys_.insert(ANDROID_SENSOR_PIXEL_MODE);
++}
++
+ /*
+  * Initialize the format conversion map to translate from Android format
+  * identifier to libcamera pixel formats and fill in the list of supported
+@@ -1701,7 +1749,7 @@ int CameraCapabilities::initializeStaticMetadata()
+ 	std::vector<int32_t> availableAeFpsTarget = {
+ 		minFps, maxYUVFps, maxYUVFps, maxYUVFps,
+ 	};
+-	if (!fastSize_.isNull())
++	if (!fastSources_.empty())
+ 		availableAeFpsTarget.insert(availableAeFpsTarget.end(), { 60, 60 });
+ 	staticMetadata_->addEntry(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
+ 				  availableAeFpsTarget);
+@@ -1764,6 +1812,8 @@ int CameraCapabilities::initializeStaticMetadata()
+ 	LOG(HAL, Info)
+ 		<< "Hardware level: " << hwLevelStrings.find(hwLevel_)->second;
+ 
++	initializeMaximumResolution();
++
+ 	staticMetadata_->addEntry(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS,
+ 				  std::vector<int32_t>(availableCharacteristicsKeys_.begin(),
+ 						       availableCharacteristicsKeys_.end()));
+@@ -1918,6 +1968,11 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplatePreview() con
+ 		requestTemplate->addEntry(ANDROID_SCALER_CROP_REGION, cropRegion);
+ 	}
+ 
++	if (!fullPhotoSize_.isNull()) {
++		uint8_t pixelMode = ANDROID_SENSOR_PIXEL_MODE_DEFAULT;
++		requestTemplate->addEntry(ANDROID_SENSOR_PIXEL_MODE, pixelMode);
++	}
++
+ 	uint8_t opticalStabilization = ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
+ 	requestTemplate->addEntry(ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
+ 				  opticalStabilization);
+diff --git a/src/android/camera_capabilities.h b/src/android/camera_capabilities.h
+index 0d8f59b..6199898 100644
+--- a/src/android/camera_capabilities.h
++++ b/src/android/camera_capabilities.h
+@@ -23,8 +23,11 @@
+ #include "raw/colour.h"
+ #include "raw/noise.h"
+ 
+-/* The largest stream at 60 fps. The live view of a video may be 4:3. */
+-inline constexpr libcamera::Size kMaxFastStream{ 1920, 1200 };
++/* A source picture for 60 fps and the largest stream that is made of it */
++struct FastSource {
++	libcamera::Size source;
++	libcamera::Size stream;
++};
+ 
+ class CameraCapabilities
+ {
+@@ -43,8 +46,8 @@ public:
+ 	 * size, and the HAL makes all Android streams from it. Null for others.
+ 	 */
+ 	const libcamera::Size &sourceSize() const { return sourceSize_; }
+-	/* Source picture for 60 fps, or a null size */
+-	const libcamera::Size &fastSize() const { return fastSize_; }
++	/* The smallest source picture for 60 fps that streams of a size can use, or null */
++	libcamera::Size fastSize(const libcamera::Size &stream) const;
+ 	/* Picture of the whole sensor for photos, if it has more than the source */
+ 	const libcamera::Size &fullSize() const { return fullSize_; }
+ 	/* Null if it was not measured for this sensor */
+@@ -91,6 +94,7 @@ private:
+ 	int initializeStreamConfigurations();
+ 	int initializeSourceStream(libcamera::CameraConfiguration *config);
+ 	void initializeRawStream(int64_t minDuration);
++	void initializeMaximumResolution();
+ 	void addRawMetadata();
+ 
+ 	int initializeStaticMetadata();
+@@ -101,7 +105,8 @@ private:
+ 	int orientation_;
+ 	bool rawStreamAvailable_;
+ 	libcamera::Size sourceSize_;
+-	libcamera::Size fastSize_;
++	/* From small to large */
++	std::vector<FastSource> fastSources_;
+ 	libcamera::Size fullSize_;
+ 	/* The part of it that has the shape of the source */
+ 	libcamera::Size fullPhotoSize_;
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index a9fd101..d3b3b0e 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -658,22 +658,23 @@ bool CameraDevice::wantsFullSource(const Camera3RequestDescriptor &descriptor)
+  */
+ int CameraDevice::selectSource(const Camera3RequestDescriptor &descriptor)
+ {
+-	const Size &fastSize = capabilities_.fastSize();
+ 	const bool full = wantsFullSource(descriptor);
+ 	camera_metadata_ro_entry_t entry;
+-	bool fast = !fastSize.isNull() && !rawPool_ && lastSettings_.isValid() &&
+-		    lastSettings_.getEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry) &&
+-		    entry.data.i32[1] > 30;
+-	for (const CameraStream &stream : streams_) {
+-		const camera3_stream_t *s = stream.camera3Stream();
+-		if (!(Size(s->width, s->height).boundedTo(kMaxFastStream) ==
+-		      Size(s->width, s->height)))
+-			fast = false;
++	Size fastSize;
++	if (!rawPool_ && lastSettings_.isValid() &&
++	    lastSettings_.getEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry) &&
++	    entry.data.i32[1] > 30) {
++		Size largest;
++		for (const CameraStream &stream : streams_) {
++			const camera3_stream_t *s = stream.camera3Stream();
++			largest.expandTo({ s->width, s->height });
++		}
++		fastSize = capabilities_.fastSize(largest);
+ 	}
+ 
+ 	StreamConfiguration &cfg = config_->at(0);
+ 	const Size size = full ? capabilities_.fullSize()
+-			: fast ? fastSize : capabilities_.sourceSize();
++			: !fastSize.isNull() ? fastSize : capabilities_.sourceSize();
+ 	if (cfg.size == size)
+ 		return 0;
+ 
+@@ -722,7 +723,7 @@ bool CameraDevice::wantsHalfSource(const Camera3RequestDescriptor &descriptor) c
+ 	const Size &source = config_->at(0).size;
+ 	const Size half = source / 2;
+ 
+-	if (rawPool_ || source != capabilities_.sourceSize())
++	if (rawPool_ || source == capabilities_.fullSize())
+ 		return false;
+ 
+ 	for (const CameraStream &stream : streams_) {
+@@ -878,6 +879,39 @@ void CameraDevice::stop()
+ 	state_ = State::Stopped;
+ }
+ 
++namespace {
++
++bool maximumResolution(const CameraMetadata &settings)
++{
++	camera_metadata_ro_entry_t entry;
++	return settings.getEntry(ANDROID_SENSOR_PIXEL_MODE, &entry) &&
++	       *entry.data.u8 == ANDROID_SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION;
++}
++
++/*
++ * Regions count in pixels of the whole sensor in the mode "maximum resolution",
++ * and in those of the source picture elsewhere.
++ */
++void scaleRegions(CameraMetadata *settings, const Size &from, const Size &to)
++{
++	for (uint32_t tag : { ANDROID_SCALER_CROP_REGION, ANDROID_CONTROL_AF_REGIONS }) {
++		camera_metadata_ro_entry_t entry;
++		if (!settings->getEntry(tag, &entry) || entry.count < 4)
++			continue;
++
++		/* The fifth value of a region to focus on is its weight. */
++		std::vector<int32_t> data(entry.data.i32, entry.data.i32 + entry.count);
++		for (unsigned int i = 0; i < 4; i++) {
++			const bool x = i % 2 == 0;
++			data[i] = int64_t(data[i]) * (x ? to.width : to.height) /
++				  (x ? from.width : from.height);
++		}
++		settings->updateEntry(tag, data.data(), data.size());
++	}
++}
++
++} /* namespace */
++
+ unsigned int CameraDevice::maxJpegBufferSize() const
+ {
+ 	return capabilities_.maxJpegBufferSize();
+@@ -1463,8 +1497,12 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 	 * a new request. Do we need to cache settings incrementally here, or is
+ 	 * it handled by the Android camera service ?
+ 	 */
+-	if (camera3Request->settings)
++	if (camera3Request->settings) {
+ 		lastSettings_ = camera3Request->settings;
++		if (maximumResolution(lastSettings_))
++			scaleRegions(&lastSettings_, capabilities_.fullPhotoSize(),
++				     capabilities_.sourceSize());
++	}
+ 
+ 	descriptor->settings_ = lastSettings_;
+ 
+@@ -2419,6 +2457,16 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
+ 		resultMetadata->addEntry(ANDROID_SCALER_CROP_REGION, cropRect);
+ 	}
+ 
++	if (!capabilities_.fullPhotoSize().isNull()) {
++		const bool maximum = maximumResolution(settings);
++		value = maximum ? ANDROID_SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION
++				: ANDROID_SENSOR_PIXEL_MODE_DEFAULT;
++		resultMetadata->addEntry(ANDROID_SENSOR_PIXEL_MODE, value);
++		if (maximum)
++			scaleRegions(resultMetadata.get(), capabilities_.sourceSize(),
++				     capabilities_.fullPhotoSize());
++	}
++
+ 	const auto &testPatternMode = metadata.get(controls::draft::TestPatternMode);
+ 	if (testPatternMode)
+ 		resultMetadata->addEntry(ANDROID_SENSOR_TEST_PATTERN_MODE,

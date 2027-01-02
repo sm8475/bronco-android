@@ -1,0 +1,16 @@
+type fastrpc_device, dev_type;
+# Memory shared with the secure world
+type qseecom_heap_device, dmabuf_heap_device_type, dev_type;
+type fingerprint_sensor_device, dev_type;
+type rmtfs_device, dev_type;
+type media_device, dev_type;
+type rfkill_device, dev_type;
+# What the modem saves: settings and calibration
+type modem_block_device, dev_type;
+# Its factory settings, never written
+type fsg_block_device, dev_type;
+type persist_ro_block_device, dev_type;
+# What identifies this phone: serial numbers, SKU, carrier, lock state
+type identity_block_device, dev_type;
+# A whole UFS logical unit
+type ufs_disk_device, dev_type;

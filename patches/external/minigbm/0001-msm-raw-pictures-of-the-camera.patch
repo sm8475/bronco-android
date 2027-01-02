@@ -1,0 +1,11 @@
+--- a/msm.c
++++ b/msm.c
+@@ -276,4 +276,8 @@ static int msm_init(struct driver *drv)
+ 	/* Android CTS tests require this. */
+ 	drv_add_combination(drv, DRM_FORMAT_BGR888, &LINEAR_METADATA, BO_USE_SW_MASK);
+ 
++	/* Raw pictures of the camera */
++	drv_add_combination(drv, DRM_FORMAT_R16, &LINEAR_METADATA,
++			    BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE | BO_USE_SW_MASK);
++
+ #ifdef SC_7280

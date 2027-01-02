@@ -1,0 +1,1572 @@
+Subject: [PATCH] android: merge photos from raw pictures
+
+Photos were merged after each picture had been developed to 8 bits, with its tone
+curve. By then dark shades and fine detail are gone, and the pictures only fit by
+whole pixels.
+
+Keep the raw pictures instead. For a photo, the GPU gives each of them its
+colours in linear light, moves it by parts of a pixel onto the latest one and adds
+it up where noise explains the difference. The sum is developed once, with the
+parameters that the software ISP used, which it now reports in the metadata.
+
+The preview does not need full size pictures for that any more, and what is kept
+takes a third of the memory. Pictures of the whole sensor are merged as before.
+
+Report the colour gains for each frame: three of four raw pictures for apps had no
+white balance.
+---
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index d3b3b0e..dcab144 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -541,25 +541,21 @@ int CameraDevice::addSourceStreams(camera3_stream_configuration_t *stream_list,
+ 	unsigned int jpegStreams = 0;
+ 	unsigned int rawStreams = 0;
+ 
+-	StreamConfiguration source;
+-	source.pixelFormat = formats::XBGR8888;
+-	source.size = size;
+-	source.bufferCount = 5;
+-	config->addConfiguration(source);
+-
+-	for (unsigned int i = 0; i < stream_list->num_streams; ++i)
++	for (unsigned int i = 0; i < stream_list->num_streams; ++i) {
+ 		rawStreams += stream_list->streams[i]->format == HAL_PIXEL_FORMAT_RAW16;
++		jpegStreams += stream_list->streams[i]->format == HAL_PIXEL_FORMAT_BLOB;
++	}
+ 	if (rawStreams > 1 || (rawStreams && capabilities_.rawSize().isNull())) {
+ 		LOG(HAL, Error) << "Raw streams are not supported like this";
+ 		return -EINVAL;
+ 	}
+-	if (rawStreams) {
+-		StreamConfiguration raw;
+-		raw.pixelFormat = capabilities_.rawFormat();
+-		raw.size = capabilities_.rawSize();
+-		raw.bufferCount = source.bufferCount;
+-		config->addConfiguration(raw);
++	if (jpegStreams > 1) {
++		LOG(HAL, Error) << "Only one stream may have photos";
++		return -EINVAL;
+ 	}
++	appHasRaw_ = rawStreams;
++	appHasPhotos_ = jpegStreams;
++	addSource(config, size);
+ 
+ 	for (unsigned int i = 0; i < stream_list->num_streams; ++i) {
+ 		camera3_stream_t *stream = stream_list->streams[i];
+@@ -575,8 +571,7 @@ int CameraDevice::addSourceStreams(camera3_stream_configuration_t *stream_list,
+ 		     (stream->format != HAL_PIXEL_FORMAT_BLOB ||
+ 		      Size(stream->width, stream->height) != capabilities_.fullPhotoSize())) ||
+ 		    (stream->format == HAL_PIXEL_FORMAT_RAW16 &&
+-		     Size(stream->width, stream->height) != size) ||
+-		    (stream->format == HAL_PIXEL_FORMAT_BLOB && jpegStreams++)) {
++		     Size(stream->width, stream->height) != size)) {
+ 			LOG(HAL, Error) << "Stream is not supported";
+ 			return -EINVAL;
+ 		}
+@@ -590,21 +585,48 @@ int CameraDevice::addSourceStreams(camera3_stream_configuration_t *stream_list,
+ 		stream->priv = static_cast<void *>(&streams_.back());
+ 	}
+ 
+-	if (config->validate() == CameraConfiguration::Invalid ||
+-	    config->at(0).size != size ||
+-	    config->at(0).pixelFormat != formats::XBGR8888 ||
+-	    (rawStreams && (config->at(1).size != capabilities_.rawSize() ||
+-			    config->at(1).pixelFormat != capabilities_.rawFormat()))) {
+-		LOG(HAL, Error) << "Source stream is not supported";
++	if (!validSource(config, size))
+ 		return -EINVAL;
+-	}
+ 
+-	updateSourcePool(config->at(0));
+-	rawPool_ = rawStreams ? makePool(config->at(1)) : nullptr;
++	updateSourcePools(*config);
+ 
+ 	return 0;
+ }
+ 
++/* A developed picture, and the raw one where it has the size that is known */
++void CameraDevice::addSource(CameraConfiguration *config, const Size &size) const
++{
++	StreamConfiguration source;
++	source.pixelFormat = formats::XBGR8888;
++	source.size = size;
++	source.bufferCount = 5;
++	config->addConfiguration(source);
++
++	if (size != capabilities_.sourceSize() || capabilities_.rawSize().isNull() ||
++	    (!appHasRaw_ && !appHasPhotos_))
++		return;
++
++	StreamConfiguration raw;
++	raw.pixelFormat = capabilities_.rawFormat();
++	raw.size = capabilities_.rawSize();
++	/* Apps get as many. Otherwise count those that are kept for photos. */
++	raw.bufferCount = source.bufferCount + (appHasRaw_ ? 0 : kKeepDim);
++	config->addConfiguration(raw);
++}
++
++bool CameraDevice::validSource(CameraConfiguration *config, const Size &size) const
++{
++	if (config->validate() == CameraConfiguration::Invalid ||
++	    config->at(0).size != size || config->at(0).pixelFormat != formats::XBGR8888 ||
++	    (config->size() > 1 && (config->at(1).size != capabilities_.rawSize() ||
++				    config->at(1).pixelFormat != capabilities_.rawFormat()))) {
++		LOG(HAL, Error) << "Source of " << size << " is not supported";
++		return false;
++	}
++
++	return true;
++}
++
+ std::shared_ptr<CameraDevice::SourcePool>
+ CameraDevice::makePool(const StreamConfiguration &cfg)
+ {
+@@ -613,21 +635,29 @@ CameraDevice::makePool(const StreamConfiguration &cfg)
+ 		this, Size(cfg.stride / 4, (cfg.frameSize + cfg.stride - 1) / cfg.stride));
+ }
+ 
+-void CameraDevice::updateSourcePool(const StreamConfiguration &cfg)
++void CameraDevice::updateSourcePools(const CameraConfiguration &config)
+ {
+ 	recentSources_.clear();
+ 
+-	const Size bufferSize(cfg.stride / 4,
+-			      (cfg.frameSize + cfg.stride - 1) / cfg.stride);
+-	if (!sourcePool_ || sourcePool_->bufferSize != bufferSize)
+-		sourcePool_ = makePool(cfg);
++	auto update = [&](std::shared_ptr<SourcePool> &pool, const StreamConfiguration &cfg) {
++		const Size bufferSize(cfg.stride / 4,
++				      (cfg.frameSize + cfg.stride - 1) / cfg.stride);
++		if (!pool || pool->bufferSize != bufferSize)
++			pool = makePool(cfg);
++	};
++
++	update(sourcePool_, config.at(0));
++	if (config.size() > 1)
++		update(rawPool_, config.at(1));
++	else
++		rawPool_ = nullptr;
+ }
+ 
+ /* Whether a request has a photo that needs all pixels of the sensor */
+ bool CameraDevice::wantsFullSource(const Camera3RequestDescriptor &descriptor)
+ {
+-	/* Raw pictures have one size. */
+-	if (rawPool_)
++	/* Raw pictures for apps have one size. */
++	if (appHasRaw_)
+ 		return false;
+ 
+ 	/* Exposure has settled on the light already. Do not lose that. */
+@@ -661,7 +691,7 @@ int CameraDevice::selectSource(const Camera3RequestDescriptor &descriptor)
+ 	const bool full = wantsFullSource(descriptor);
+ 	camera_metadata_ro_entry_t entry;
+ 	Size fastSize;
+-	if (!rawPool_ && lastSettings_.isValid() &&
++	if (!appHasRaw_ && lastSettings_.isValid() &&
+ 	    lastSettings_.getEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry) &&
+ 	    entry.data.i32[1] > 30) {
+ 		Size largest;
+@@ -672,10 +702,9 @@ int CameraDevice::selectSource(const Camera3RequestDescriptor &descriptor)
+ 		fastSize = capabilities_.fastSize(largest);
+ 	}
+ 
+-	StreamConfiguration &cfg = config_->at(0);
+ 	const Size size = full ? capabilities_.fullSize()
+ 			: !fastSize.isNull() ? fastSize : capabilities_.sourceSize();
+-	if (cfg.size == size)
++	if (config_->at(0).size == size)
+ 		return 0;
+ 
+ 	/*
+@@ -690,19 +719,22 @@ int CameraDevice::selectSource(const Camera3RequestDescriptor &descriptor)
+ 		state_ = State::Stopped;
+ 	}
+ 
+-	cfg.size = size;
+-	cfg.pixelFormat = formats::XBGR8888;
+-	if (config_->validate() == CameraConfiguration::Invalid || cfg.size != size) {
+-		LOG(HAL, Error) << "Source of " << size << " is not supported";
++	std::unique_ptr<CameraConfiguration> config = camera_->generateConfiguration();
++	if (!config)
++		return -EINVAL;
++	config->orientation = config_->orientation;
++	addSource(config.get(), size);
++	if (!validSource(config.get(), size))
+ 		return -EINVAL;
+-	}
+ 
+-	int ret = camera_->configure(config_.get());
++	int ret = camera_->configure(config.get());
+ 	if (ret)
+ 		return ret;
+ 
+-	updateSourcePool(cfg);
++	config_ = std::move(config);
++	updateSourcePools(*config_);
+ 	for (CameraStream &stream : streams_) {
++		stream.setConfiguration(config_.get());
+ 		/* Photos go by the size in their request. */
+ 		if (stream.camera3Stream()->format == HAL_PIXEL_FORMAT_BLOB)
+ 			continue;
+@@ -723,11 +755,11 @@ bool CameraDevice::wantsHalfSource(const Camera3RequestDescriptor &descriptor) c
+ 	const Size &source = config_->at(0).size;
+ 	const Size half = source / 2;
+ 
+-	if (rawPool_ || source == capabilities_.fullSize())
++	if (source == capabilities_.fullSize())
+ 		return false;
+ 
+ 	for (const CameraStream &stream : streams_) {
+-		if (stream.camera3Stream()->format == HAL_PIXEL_FORMAT_BLOB &&
++		if (stream.camera3Stream()->format == HAL_PIXEL_FORMAT_BLOB && !rawPool_ &&
+ 		    (lastGain_ >= kMinMergeGain || flash_.busy()))
+ 			return false;
+ 	}
+@@ -767,6 +799,8 @@ int CameraDevice::addSource(Camera3RequestDescriptor *descriptor)
+ 		return -ENOMEM;
+ 	}
+ 
++	descriptor->rawStride_ = config_->at(1).stride;
++
+ 	return descriptor->request_->addBuffer(config_->at(1).stream(),
+ 					       descriptor->rawBuffer_.get());
+ }
+@@ -1899,8 +1933,9 @@ void CameraDevice::keepSource(Camera3RequestDescriptor *descriptor)
+ 	const bool photos = std::any_of(streams_.begin(), streams_.end(), [](const CameraStream &s) {
+ 		return s.camera3Stream()->format == HAL_PIXEL_FORMAT_BLOB;
+ 	});
++	const bool raw = descriptor->rawBuffer_ && !full;
+ 	const bool half = metadata.get(controls::draft::HalfSizeOutput).value_or(false);
+-	if (!photos || half || (gain < kMinMergeGain && !full)) {
++	if (!photos || (!raw && (half || (gain < kMinMergeGain && !full)))) {
+ 		recentSources_.clear();
+ 		return;
+ 	}
+@@ -1912,6 +1947,7 @@ void CameraDevice::keepSource(Camera3RequestDescriptor *descriptor)
+ 	for (const auto &buffer : descriptor->buffers_) {
+ 		if (buffer.stream->camera3Stream()->format != HAL_PIXEL_FORMAT_BLOB)
+ 			continue;
++		descriptor->mergeRaw_ = raw;
+ 		for (const RecentSource &recent : recentSources_) {
+ 			if (recent.flash == flash &&
+ 			    std::abs(recent.exposure - exposure) < exposure * 0.03)
+@@ -1919,7 +1955,7 @@ void CameraDevice::keepSource(Camera3RequestDescriptor *descriptor)
+ 		}
+ 	}
+ 
+-	recentSources_.push_back({ descriptor->sourceBuffer_, exposure, flash, focus });
++	recentSources_.push_back({ raw ? descriptor->rawBuffer_ : descriptor->sourceBuffer_, exposure, flash, focus });
+ 	const unsigned int keep = full ? kMostFull
+ 				: gain < kDimGain ? kKeep : kKeepDim;
+ 	while (recentSources_.size() > keep)
+@@ -2352,13 +2388,13 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
+ 		resultMetadata->addEntry(ANDROID_SENSOR_SENSITIVITY,
+ 					 std::clamp<int32_t>(std::lround(*gain * 100), 32, 2400));
+ 
+-	if (rawPool_)
++	if (appHasRaw_)
+ 		resultMetadata->addEntry(ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST,
+ 					 int32_t(100));
+ 
+ 	/* What a white area looks like in the raw picture */
+ 	const auto &colourGains = metadata.get(controls::ColourGains);
+-	if (rawPool_ && colourGains && (*colourGains)[0] > 0 && (*colourGains)[1] > 0) {
++	if (appHasRaw_ && colourGains && (*colourGains)[0] > 0 && (*colourGains)[1] > 0) {
+ 		constexpr int32_t kUnit = 1 << 16;
+ 		const std::vector<camera_metadata_rational_t> neutral{
+ 			{ static_cast<int32_t>(std::lround(kUnit / (*colourGains)[0])), kUnit },
+@@ -2368,7 +2404,7 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
+ 		resultMetadata->addEntry(ANDROID_SENSOR_NEUTRAL_COLOR_POINT, neutral);
+ 	}
+ 
+-	if (rawPool_ && gain && capabilities_.rawNoise()) {
++	if (appHasRaw_ && gain && capabilities_.rawNoise()) {
+ 		const RawNoise noise = capabilities_.rawNoise()->at(*gain);
+ 		/* The same for the four colours of the pattern */
+ 		const std::vector<double> profile{
+diff --git a/src/android/camera_device.h b/src/android/camera_device.h
+index 8ea7882..62d95e3 100644
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -110,7 +110,9 @@ private:
+ 	int addSource(Camera3RequestDescriptor *descriptor);
+ 	int queue(std::unique_ptr<Camera3RequestDescriptor> descriptor);
+ 	int queueSeries(const Camera3RequestDescriptor &photo);
+-	void updateSourcePool(const libcamera::StreamConfiguration &cfg);
++	void addSource(libcamera::CameraConfiguration *config, const libcamera::Size &size) const;
++	bool validSource(libcamera::CameraConfiguration *config, const libcamera::Size &size) const;
++	void updateSourcePools(const libcamera::CameraConfiguration &config);
+ 	void completeDescriptor(Camera3RequestDescriptor *descriptor)
+ 		LIBCAMERA_TSA_EXCLUDES(descriptorsMutex_);
+ 	void sendCaptureResults() LIBCAMERA_TSA_REQUIRES(descriptorsMutex_);
+@@ -137,8 +139,10 @@ private:
+ 	const camera3_callback_ops_t *callbacks_;
+ 
+ 	std::shared_ptr<SourcePool> sourcePool_;
+-	/* Only while the app has a raw stream */
++	/* Raw pictures, for apps and to make photos of */
+ 	std::shared_ptr<SourcePool> rawPool_;
++	bool appHasRaw_ = false;
++	bool appHasPhotos_ = false;
+ 
+ 	std::vector<CameraStream> streams_;
+ 
+diff --git a/src/android/camera_request.h b/src/android/camera_request.h
+index ec5c173..a12697d 100644
+--- a/src/android/camera_request.h
++++ b/src/android/camera_request.h
+@@ -84,6 +84,9 @@ public:
+ 		int32_t focus;
+ 	};
+ 	std::vector<Earlier> earlier_;
++	/* They are raw, and the one of this request is as well. */
++	bool mergeRaw_ = false;
++	unsigned int rawStride_ = 0;
+ 	/* The same for the picture of this request */
+ 	int32_t sourceFocus_ = -1;
+ 	/* Its size, which may change from one request to the next */
+diff --git a/src/android/camera_stream.h b/src/android/camera_stream.h
+index 7dd41bb..696b3e6 100644
+--- a/src/android/camera_stream.h
++++ b/src/android/camera_stream.h
+@@ -123,6 +123,7 @@ public:
+ 	Type type() const { return type_; }
+ 	camera3_stream_t *camera3Stream() const { return camera3Stream_; }
+ 	const libcamera::StreamConfiguration &configuration() const;
++	void setConfiguration(const libcamera::CameraConfiguration *config) { config_ = config; }
+ 	libcamera::Stream *stream() const;
+ 	CameraStream *sourceStream() const { return sourceStream_; }
+ 
+diff --git a/src/android/jpeg/meson.build b/src/android/jpeg/meson.build
+index 4203d64..7bda136 100644
+--- a/src/android/jpeg/meson.build
++++ b/src/android/jpeg/meson.build
+@@ -6,6 +6,8 @@ android_hal_sources += files([
+     'exif.cpp',
+     'merge.cpp',
+     'post_processor_jpeg.cpp',
++    'raw_align.cpp',
++    'raw_merge.cpp',
+     'shadows.cpp',
+     'thumbnailer.cpp'
+ ])
+diff --git a/src/android/jpeg/post_processor_jpeg.cpp b/src/android/jpeg/post_processor_jpeg.cpp
+index cf3e38d..ae9730c 100644
+--- a/src/android/jpeg/post_processor_jpeg.cpp
++++ b/src/android/jpeg/post_processor_jpeg.cpp
+@@ -33,8 +33,10 @@
+ #include <libcamera/control_ids.h>
+ #include <libcamera/formats.h>
+ 
++#include "libcamera/internal/bayer_format.h"
+ #include "libcamera/internal/dma_buf_allocator.h"
+ #include "libcamera/internal/mapped_framebuffer.h"
++#include "libcamera/internal/software_isp/debayer_params.h"
+ 
+ #include "../yuv/post_processor_rgb.h"
+ 
+@@ -82,12 +84,67 @@ int PostProcessorJpeg::configure(const StreamConfiguration &inCfg,
+ 	return encoder_->configure(inCfg);
+ }
+ 
++/*
++ * Make the source picture of raw ones, the latest first, with four bytes per pixel.
++ * The result has the size of the raw pictures.
++ */
++bool PostProcessorJpeg::mergeRaw(const Camera3RequestDescriptor &request, float gain)
++{
++	const CameraCapabilities &capabilities = *cameraDevice_->capabilities();
++	const Size &size = capabilities.rawSize();
++	const auto bytes = request.request_->metadata().get(controls::draft::DevelopParams);
++	static_assert(std::is_trivially_copyable_v<DebayerParams>);
++	if (!bytes || bytes->size() != sizeof(DebayerParams) || !capabilities.rawNoise())
++		return false;
++	DebayerParams params;
++	memcpy(&params, bytes->data(), sizeof(params));
++
++	std::vector<const FrameBuffer *> buffers{ request.rawBuffer_.get() };
++	for (auto earlier = request.earlier_.rbegin(); earlier != request.earlier_.rend(); ++earlier)
++		buffers.push_back(earlier->buffer.get());
++
++	std::list<DmaSyncer> syncs;
++	std::list<MappedFrameBuffer> maps;
++	std::vector<RawMerger::Picture> pictures;
++	for (const FrameBuffer *buffer : buffers) {
++		syncs.emplace_back(buffer->planes()[0].fd, DmaSyncer::SyncType::Read);
++		const MappedFrameBuffer &map =
++			maps.emplace_back(buffer, MappedFrameBuffer::MapFlag::Read);
++		if (!map.isValid())
++			return false;
++		pictures.push_back({ map.planes()[0].data(), 1.0f });
++	}
++
++	const BayerFormat::Order order = BayerFormat::fromPixelFormat(capabilities.rawFormat()).order;
++	const RawNoise noise = capabilities.rawNoise()->at(gain);
++	RawMerger::Settings settings = {};
++	settings.width = size.width;
++	settings.height = size.height;
++	settings.stride = request.rawStride_;
++	settings.redX = order == BayerFormat::GRBG || order == BayerFormat::BGGR;
++	settings.redY = order == BayerFormat::GBRG || order == BayerFormat::BGGR;
++	settings.noiseScale = noise.scale;
++	settings.noiseOffset = noise.offset;
++	for (unsigned int i = 0; i < 3; i++) {
++		settings.black[i] = params.blackLevel[i];
++		settings.gains[i] = params.gains[i];
++	}
++	std::ranges::copy(params.combinedMatrix.data(), settings.colour.begin());
++	settings.lens = params.lscLut.data();
++	settings.lensSize = DebayerParams::kLscGridSize;
++	settings.tone = params.toneLut.data();
++	settings.toneSize = DebayerParams::kToneSize;
++
++	merged_.resize(static_cast<size_t>(size.width) * size.height * 4);
++	return merger_.merge(pictures, settings, merged_.data());
++}
++
+ /* Crop and scale the source picture to the size of the stream. */
+ std::span<uint8_t>
+ PostProcessorJpeg::scaleSource(Camera3RequestDescriptor::StreamBuffer *streamBuffer)
+ {
+-	const Size &sourceSize = streamBuffer->request->sourceSize_;
+-	const unsigned int sourceStride = streamBuffer->request->sourceStride_;
++	Size sourceSize = streamBuffer->request->sourceSize_;
++	unsigned int sourceStride = streamBuffer->request->sourceStride_;
+ 
+ 	/* The GPU may have written it behind the CPU's cache. */
+ 	const DmaSyncer sync(streamBuffer->srcBuffer->planes()[0].fd,
+@@ -124,6 +181,24 @@ PostProcessorJpeg::scaleSource(Camera3RequestDescriptor::StreamBuffer *streamBuf
+ 	std::vector<std::unique_ptr<uint8_t[]>> merged;
+ 	std::vector<const uint8_t *> parts;
+ 	size_t fewest = earlier.size() + 1;
++
++	const bool raw = streamBuffer->request->mergeRaw_ &&
++			 mergeRaw(*streamBuffer->request, metadata.get(controls::AnalogueGain).value_or(1.0f));
++	if (raw) {
++		/* The same part of the sensor as in the developed pictures */
++		const Size &rawSize = cameraDevice_->capabilities()->rawSize();
++		sourceStride = rawSize.width * 4;
++		parts.push_back(merged_.data() +
++				(rawSize.height - sourceSize.height) / 2 * sourceStride +
++				(rawSize.width - sourceSize.width) / 2 * 4);
++		positions.clear();
++	} else if (streamBuffer->request->mergeRaw_) {
++		LOG(JPEG, Error) << "Failed to merge raw pictures";
++		earlier.clear();
++		fewest = 1;
++		positions = { focus };
++	}
++
+ 	for (int32_t position : positions) {
+ 		std::list<DmaSyncer> syncs;
+ 		std::list<MappedFrameBuffer> maps;
+@@ -164,8 +239,8 @@ PostProcessorJpeg::scaleSource(Camera3RequestDescriptor::StreamBuffer *streamBuf
+ 			joinFocus(merged[0].get(), std::span(parts).subspan(1), sourceSize.width,
+ 				  sourceSize.height, sourceStride);
+ 		picture = parts[0];
+-		LOG(JPEG, Info) << "Merged pictures from " << parts.size()
+-				<< " lens positions, at least " << fewest << " each, in "
++		LOG(JPEG, Info) << "Merged " << (raw ? "raw " : "") << "pictures from "
++				<< parts.size() << " lens positions, at least " << fewest << " each, in "
+ 				<< std::chrono::duration_cast<std::chrono::milliseconds>(
+ 					   std::chrono::steady_clock::now() - mergeStart).count()
+ 				<< " ms";
+@@ -174,6 +249,7 @@ PostProcessorJpeg::scaleSource(Camera3RequestDescriptor::StreamBuffer *streamBuf
+ 	scaled_.resize(static_cast<size_t>(streamSize_.width) * streamSize_.height * 4);
+ 	int ret = ::scaleSource(picture, sourceStride, crop, scaled_.data(), streamSize_);
+ 	merged.clear();
++	earlier.clear();
+ 	if (ret)
+ 		return {};
+ 
+diff --git a/src/android/jpeg/post_processor_jpeg.h b/src/android/jpeg/post_processor_jpeg.h
+index 2b05907..3266230 100644
+--- a/src/android/jpeg/post_processor_jpeg.h
++++ b/src/android/jpeg/post_processor_jpeg.h
+@@ -9,6 +9,7 @@
+ 
+ #include "../post_processor.h"
+ #include "encoder_libjpeg.h"
++#include "raw_merge.h"
+ #include "thumbnailer.h"
+ 
+ #include <libcamera/geometry.h>
+@@ -32,6 +33,8 @@ private:
+ 
+ 	std::span<uint8_t> scaleSource(Camera3RequestDescriptor::StreamBuffer *streamBuffer);
+ 
++	bool mergeRaw(const Camera3RequestDescriptor &request, float gain);
++
+ 	CameraDevice *const cameraDevice_;
+ 	std::unique_ptr<Encoder> encoder_;
+ 	libcamera::Size streamSize_;
+@@ -41,4 +44,7 @@ private:
+ 	/* Used when the source is an RGB picture of any size. */
+ 	bool rgbSource_ = false;
+ 	std::vector<uint8_t> scaled_;
++
++	RawMerger merger_;
++	std::vector<uint8_t> merged_;
+ };
+diff --git a/src/android/jpeg/raw_align.cpp b/src/android/jpeg/raw_align.cpp
+new file mode 100644
+index 0000000..84249c2
+--- /dev/null
++++ b/src/android/jpeg/raw_align.cpp
+@@ -0,0 +1,236 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Motion between raw pictures
++ */
++
++#include "raw_align.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++
++#include "parallel.h"
++
++namespace {
++
++/* Distance of the tiles at half size. Each covers twice as much. */
++constexpr int kStep = 32;
++constexpr int kTile = 2 * kStep;
++
++/* Slopes that noise makes on its own, so that it does not look like detail */
++constexpr float kNoiseSlope = 15.0f;
++
++} /* namespace */
++
++RawAligner::RawAligner(unsigned int width, unsigned int height, unsigned int stride, float black)
++	: width_(width / 2), height_(height / 2), stride_(stride), black_(black * 1023),
++	  columns_((width_ + kStep - 1) / kStep), rows_((height_ + kStep - 1) / kStep)
++{
++}
++
++void RawAligner::setBase(const uint8_t *raw)
++{
++	base_ = pyramid(raw, 1.0f);
++}
++
++RawAligner::Plane RawAligner::quarter(const Plane &in)
++{
++	Plane plane;
++	plane.width = in.width / 4;
++	plane.height = in.height / 4;
++	plane.data.resize(static_cast<size_t>(plane.width) * plane.height);
++
++	for (int y = 0; y < plane.height; y++) {
++		uint8_t *out = &plane.data[static_cast<size_t>(y) * plane.width];
++		const uint8_t *a = in.row(y * 4), *b = in.row(y * 4 + 1);
++		const uint8_t *c = in.row(y * 4 + 2), *d = in.row(y * 4 + 3);
++		for (int x = 0; x < plane.width; x++) {
++			int sum = 8;
++			for (int i = x * 4; i < x * 4 + 4; i++)
++				sum += a[i] + b[i] + c[i] + d[i];
++			out[x] = sum >> 4;
++		}
++	}
++
++	return plane;
++}
++
++RawAligner::Pyramid RawAligner::pyramid(const uint8_t *raw, float scale) const
++{
++	/* The root makes noise alike everywhere, so that differences compare. */
++	std::array<uint8_t, 1024> root;
++	for (int i = 0; i < 1024; i++)
++		root[i] = std::min(255.0f, 8.0f * std::sqrt(std::max(i - black_, 0.0f) * scale + 1.0f));
++
++	Pyramid result;
++	Plane &half = result.half;
++	half.width = width_;
++	half.height = height_;
++	half.data.resize(static_cast<size_t>(width_) * height_);
++
++	/* The high bits of the four colours. Four pixels are in five bytes. */
++	parallelRows(height_, [&](unsigned int first, unsigned int last) {
++		for (size_t y = first; y < last; y++) {
++			const uint8_t *a = raw + 2 * y * stride_;
++			const uint8_t *b = a + stride_;
++			uint8_t *out = &half.data[y * width_];
++			for (int x = 0; x + 1 < width_; x += 2, a += 5, b += 5) {
++				out[x] = root[a[0] + a[1] + b[0] + b[1]];
++				out[x + 1] = root[a[2] + a[3] + b[2] + b[3]];
++			}
++		}
++	});
++
++	result.eighth = quarter(half);
++	result.coarse = quarter(result.eighth);
++
++	return result;
++}
++
++/* Mean difference in 1/256 steps between a part of A and the moved part of B */
++unsigned int RawAligner::difference(const Plane &a, const Plane &b, int left, int top,
++				    int width, int height, int dx, int dy, int step)
++{
++	const int x0 = std::max({ left, 0, -dx });
++	const int x1 = std::min({ left + width, a.width, b.width - dx });
++	const int y0 = std::max({ top, 0, -dy });
++	const int y1 = std::min({ top + height, a.height, b.height - dy });
++	if ((x1 - x0) * 2 < width || (y1 - y0) * 2 < height)
++		return ~0U;
++
++	unsigned int sum = 0, count = 0;
++	for (int y = y0; y < y1; y += step) {
++		const uint8_t *p = a.row(y) + x0;
++		const uint8_t *q = b.row(y + dy) + x0 + dx;
++		const int n = x1 - x0;
++		for (int i = 0; i < n; i++)
++			sum += std::abs(p[i] - q[i]);
++		count += n;
++	}
++
++	return static_cast<uint64_t>(sum) * 256 / count;
++}
++
++std::vector<float> RawAligner::find(const uint8_t *raw, float scale) const
++{
++	const Pyramid other = pyramid(raw, scale);
++
++	unsigned int least = ~0U;
++	int wholeX = 0, wholeY = 0;
++	for (int y = -8; y <= 8; y++) {
++		for (int x = -8; x <= 8; x++) {
++			unsigned int cost = difference(base_.coarse, other.coarse, 0, 0,
++						       base_.coarse.width, base_.coarse.height, x, y, 1);
++			if (cost == ~0U)
++				continue;
++			cost += 4 * (std::abs(x) + std::abs(y));
++			if (cost < least) {
++				least = cost;
++				wholeX = x * 4;
++				wholeY = y * 4;
++			}
++		}
++	}
++
++	std::vector<float> motion(static_cast<size_t>(columns_) * rows_ * 2);
++	parallelRows(rows_, [&](unsigned int first, unsigned int last) {
++		for (int y = first; y < static_cast<int>(last); y++)
++			for (int x = 0; x < columns_; x++)
++				findTile(other, x, y, wholeX, wholeY,
++					 &motion[(static_cast<size_t>(y) * columns_ + x) * 2]);
++	});
++
++	return motion;
++}
++
++void RawAligner::findTile(const Pyramid &other, int column, int row, int wholeX, int wholeY,
++			  float *motion) const
++{
++	const int left = column * kStep + (kStep - kTile) / 2;
++	const int top = row * kStep + (kStep - kTile) / 2;
++
++	/* Flat places look the same everywhere, so they follow the whole picture. */
++	unsigned int least = ~0U;
++	int nearX = wholeX, nearY = wholeY;
++	for (int y = wholeY - 4; y <= wholeY + 4; y++) {
++		for (int x = wholeX - 4; x <= wholeX + 4; x++) {
++			unsigned int cost = difference(base_.eighth, other.eighth, left / 4 - 4,
++						       top / 4 - 4, kTile / 4 + 8, kTile / 4 + 8, x, y, 1);
++			if (cost == ~0U)
++				continue;
++			cost += 24 * (std::abs(x - wholeX) + std::abs(y - wholeY));
++			if (cost < least) {
++				least = cost;
++				nearX = x;
++				nearY = y;
++			}
++		}
++	}
++
++	const Plane &a = base_.half;
++	const Plane &b = other.half;
++	int dx = nearX * 4, dy = nearY * 4;
++	least = ~0U;
++	for (int y = nearY * 4 - 3; y <= nearY * 4 + 3; y++) {
++		for (int x = nearX * 4 - 3; x <= nearX * 4 + 3; x++) {
++			unsigned int cost = difference(a, b, left, top, kTile, kTile, x, y, 4);
++			if (cost == ~0U)
++				continue;
++			cost += 6 * (std::abs(x - nearX * 4) + std::abs(y - nearY * 4));
++			if (cost < least) {
++				least = cost;
++				dx = x;
++				dy = y;
++			}
++		}
++	}
++
++	/* The rest follows from the slopes and the difference that remains. */
++	const int x0 = std::max({ left, 1, 1 - dx });
++	const int x1 = std::min({ left + kTile, a.width - 1, b.width - 2 - dx });
++	const int y0 = std::max({ top, 1, 1 - dy });
++	const int y1 = std::min({ top + kTile, a.height - 1, b.height - 2 - dy });
++	float partX = 0, partY = 0;
++	for (unsigned int i = 0; i < 3 && x1 - x0 > 16 && y1 - y0 > 16; i++) {
++		const int wx = std::floor(partX), wy = std::floor(partY);
++		const float fx = partX - wx, fy = partY - wy;
++		const float k0 = (1 - fx) * (1 - fy), k1 = fx * (1 - fy);
++		const float k2 = (1 - fx) * fy, k3 = fx * fy;
++		float xx = 0, xy = 0, yy = 0, xt = 0, yt = 0;
++
++		for (int y = y0; y < y1; y += 2) {
++			const uint8_t *p = a.row(y), *above = a.row(y - 1), *below = a.row(y + 1);
++			const uint8_t *q = b.row(y + dy + wy) + dx + wx, *r = q + b.width;
++			float sums[5] = {};
++			for (int x = x0; x < x1; x++) {
++				const float h = (p[x + 1] - p[x - 1]) * 0.5f;
++				const float v = (below[x] - above[x]) * 0.5f;
++				const float t = q[x] * k0 + q[x + 1] * k1 + r[x] * k2 + r[x + 1] * k3 - p[x];
++				sums[0] += h * h;
++				sums[1] += h * v;
++				sums[2] += v * v;
++				sums[3] += h * t;
++				sums[4] += v * t;
++			}
++			xx += sums[0];
++			xy += sums[1];
++			yy += sums[2];
++			xt += sums[3];
++			yt += sums[4];
++		}
++
++		const float keep = kNoiseSlope * (x1 - x0) * (y1 - y0) / 2;
++		xx += keep;
++		yy += keep;
++		const float scale = 1.0f / (xx * yy - xy * xy);
++		const float stepX = (xy * yt - yy * xt) * scale;
++		const float stepY = (xy * xt - xx * yt) * scale;
++		partX = std::clamp(partX + stepX, -0.99f, 0.99f);
++		partY = std::clamp(partY + stepY, -0.99f, 0.99f);
++		if (stepX * stepX + stepY * stepY < 0.0004f)
++			break;
++	}
++
++	motion[0] = 2 * (dx + partX);
++	motion[1] = 2 * (dy + partY);
++}
+diff --git a/src/android/jpeg/raw_align.h b/src/android/jpeg/raw_align.h
+new file mode 100644
+index 0000000..f0d096a
+--- /dev/null
++++ b/src/android/jpeg/raw_align.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Motion between raw pictures
++ */
++
++#pragma once
++
++#include <array>
++#include <stdint.h>
++#include <vector>
++
++/*
++ * The motion is searched for the whole picture at a 32nd of the size, then for
++ * tiles at an eighth and at half of it, and refined to parts of a pixel there.
++ */
++class RawAligner
++{
++public:
++	RawAligner(unsigned int width, unsigned int height, unsigned int stride, float black);
++
++	void setBase(const uint8_t *raw);
++
++	/* Horizontal and vertical motion of each tile, in pixels of the raw picture */
++	std::vector<float> find(const uint8_t *raw, float scale) const;
++
++	int columns() const { return columns_; }
++	int rows() const { return rows_; }
++
++private:
++	struct Plane {
++		int width = 0;
++		int height = 0;
++		std::vector<uint8_t> data;
++
++		const uint8_t *row(int y) const { return &data[static_cast<size_t>(y) * width]; }
++	};
++
++	struct Pyramid {
++		Plane half;
++		Plane eighth;
++		Plane coarse;
++	};
++
++	static Plane quarter(const Plane &in);
++	static unsigned int difference(const Plane &a, const Plane &b, int left, int top,
++				       int width, int height, int dx, int dy, int step);
++
++	Pyramid pyramid(const uint8_t *raw, float scale) const;
++	void findTile(const Pyramid &other, int column, int row, int wholeX, int wholeY,
++		      float *motion) const;
++
++	int width_;
++	int height_;
++	unsigned int stride_;
++	float black_;
++	int columns_;
++	int rows_;
++	Pyramid base_;
++};
+diff --git a/src/android/jpeg/raw_merge.cpp b/src/android/jpeg/raw_merge.cpp
+new file mode 100644
+index 0000000..e129c7d
+--- /dev/null
++++ b/src/android/jpeg/raw_merge.cpp
+@@ -0,0 +1,595 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Merge raw pictures of one scene and develop the result
++ *
++ * Each picture gets its three colours, still as linear light, and is moved onto
++ * the first one by parts of a pixel. Their average has less noise and more shades
++ * than a single picture. Where they differ by more than noise explains, something
++ * moved, and only the first picture is used. White balance, lens correction and
++ * colours are the same as in the software ISP; the tone curve comes last.
++ */
++
++#include "raw_merge.h"
++
++#include <future>
++#include <map>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES3/gl31.h>
++
++#include "raw_align.h"
++
++namespace {
++
++constexpr char kVertex[] = R"(#version 310 es
++void main()
++{
++	gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0.0, 1.0);
++}
++)";
++
++constexpr char kCommon[] = R"(#version 310 es
++precision highp float;
++precision highp int;
++precision highp sampler2D;
++
++uniform ivec2 size;
++uniform ivec2 firstRed;
++uniform vec3 black;
++uniform vec3 gains;
++uniform vec2 noise;
++uniform float scale;
++uniform bool base;
++
++uniform sampler2D lens;
++
++layout(location = 0) out vec4 result;
++
++vec3 allGains(vec2 at)
++{
++	return gains * texture(lens, at).rgb * (255.0 / 64.0);
++}
++
++/* 0, 0 for red, 1, 1 for blue */
++ivec2 colourAt(ivec2 p)
++{
++	return (p + firstRed) & 1;
++}
++)";
++
++/* Every pixel with all gains, from 0 for black */
++constexpr char kUnpack[] = R"(
++uniform sampler2D raw;
++
++ivec2 inside(ivec2 p)
++{
++	/* Mirrored at the borders, which keeps the colours in place */
++	p = abs(p);
++	return size - 1 - abs(size - 1 - p);
++}
++
++float value(ivec2 p)
++{
++	int group = (p.x >> 2) * 5;
++	int part = p.x & 3;
++	float high = texelFetch(raw, ivec2(group + part, p.y), 0).r * 255.0;
++	int low = int(texelFetch(raw, ivec2(group + 4, p.y), 0).r * 255.0 + 0.5);
++	return (high * 4.0 + float((low >> (2 * part)) & 3)) / 1023.0;
++}
++
++void main()
++{
++	ivec2 p = ivec2(gl_FragCoord.xy);
++	ivec2 c = colourAt(p);
++	int i = c.x != c.y ? 1 : c.x * 2;
++	float v = (value(p) - black[i]) / (1.0 - black[i]);
++
++	/* A single pixel far above all of its colour around it is a fault of the sensor. */
++	float most = 0.0;
++	for (int y = -2; y <= 2; y += 2)
++		for (int x = -2; x <= 2; x += 2)
++			if (x != 0 || y != 0)
++				most = max(most, value(inside(p + ivec2(x, y))));
++	most = max((most - black[i]) / (1.0 - black[i]), 0.0);
++	v = min(v, most * 1.25 + 2.0 * sqrt(noise.x * most + noise.y));
++
++	result = vec4(v * allGains(gl_FragCoord.xy / vec2(size))[i] * scale);
++}
++)";
++
++/* Green for all pixels, next to their own value */
++constexpr char kGreen[] = R"(
++uniform sampler2D light;
++
++float value(ivec2 p)
++{
++	p = abs(p);
++	return texelFetch(light, size - 1 - abs(size - 1 - p), 0).r;
++}
++
++void main()
++{
++	ivec2 p = ivec2(gl_FragCoord.xy);
++	float v = value(p);
++	ivec2 c = colourAt(p);
++	if (c.x != c.y) {
++		result = vec4(v, v, 0.0, 1.0);
++		return;
++	}
++
++	float left = value(p + ivec2(-1, 0)), right = value(p + ivec2(1, 0));
++	float up = value(p + ivec2(0, -1)), down = value(p + ivec2(0, 1));
++	float bendX = 2.0 * v - value(p + ivec2(-2, 0)) - value(p + ivec2(2, 0));
++	float bendY = 2.0 * v - value(p + ivec2(0, -2)) - value(p + ivec2(0, 2));
++
++	/* Go along edges, not across. The diagonal pixels steady that against noise. */
++	float a = value(p + ivec2(-1, -1)), b = value(p + ivec2(1, -1));
++	float d = value(p + ivec2(-1, 1)), e = value(p + ivec2(1, 1));
++	float slopeX = abs(left - right) + abs(bendX) + 0.5 * (abs(a - b) + abs(d - e));
++	float slopeY = abs(up - down) + abs(bendY) + 0.5 * (abs(a - d) + abs(b - e));
++	float variance = noise.x * max(v, 0.0) + noise.y * 4.0;
++	float weightX = 1.0 / (slopeX * slopeX + variance);
++	float weightY = 1.0 / (slopeY * slopeY + variance);
++	float green = ((left + right) * 0.5 + bendX * 0.25) * weightX +
++		      ((up + down) * 0.5 + bendY * 0.25) * weightY;
++
++	float low = min(min(left, right), min(up, down));
++	float high = max(max(left, right), max(up, down));
++	float room = (high - low) * 0.5 + sqrt(variance);
++	result = vec4(v, clamp(green / (weightX + weightY), low - room, high + room), 0.0, 1.0);
++}
++)";
++
++/* Red and blue, by their difference to green */
++constexpr char kColour[] = R"(
++uniform sampler2D green;
++
++float difference(ivec2 p)
++{
++	p = abs(p);
++	p = size - 1 - abs(size - 1 - p);
++	vec2 v = texelFetch(green, p, 0).rg;
++	return v.r - v.g;
++}
++
++void main()
++{
++	ivec2 p = ivec2(gl_FragCoord.xy);
++	ivec2 c = colourAt(p);
++	vec2 v = texelFetch(green, p, 0).rg;
++
++	if (c.x == c.y) {
++		float other = v.g + (difference(p + ivec2(-1, -1)) + difference(p + ivec2(1, 1)) +
++				     difference(p + ivec2(1, -1)) + difference(p + ivec2(-1, 1))) * 0.25;
++		result = c.x == 0 ? vec4(v.r, v.g, other, 1.0) : vec4(other, v.g, v.r, 1.0);
++	} else {
++		float beside = v.g + (difference(p + ivec2(-1, 0)) + difference(p + ivec2(1, 0))) * 0.5;
++		float above = v.g + (difference(p + ivec2(0, -1)) + difference(p + ivec2(0, 1))) * 0.5;
++		result = c.y == 0 ? vec4(beside, v.g, above, 1.0) : vec4(above, v.g, beside, 1.0);
++	}
++}
++)";
++
++/* At half size: the first picture, or the difference of another one to it */
++constexpr char kDifference[] = R"(
++uniform sampler2D image;
++uniform sampler2D first;
++uniform sampler2D motion;
++
++void main()
++{
++	vec2 at = gl_FragCoord.xy * 2.0 / vec2(size);
++	if (base) {
++		result = texture(image, at);
++		return;
++	}
++
++	vec2 other = at + texture(motion, at).rg / vec2(size);
++	if (any(lessThan(other, vec2(0.0))) || any(greaterThan(other, vec2(1.0))))
++		result = vec4(4.0);
++	else
++		result = vec4(texture(image, other).rgb -
++			      texelFetch(first, ivec2(gl_FragCoord.xy), 0).rgb, 1.0);
++}
++)";
++
++/* How much of a picture to use: all of it where noise explains the difference */
++constexpr char kTrust[] = R"(
++uniform sampler2D difference;
++uniform sampler2D first;
++
++void main()
++{
++	vec2 at = gl_FragCoord.xy * 2.0 / vec2(size);
++	vec3 gain = allGains(at);
++	float most = 0.0;
++
++	/* The mean of a larger area has less noise and shows weaker differences. */
++	for (int level = 1; level <= 4; level++) {
++		float lod = float(level);
++		vec2 step = float(2 << level) / vec2(size);
++		vec3 d = textureLod(difference, at, lod).rgb;
++		vec3 mean = max(textureLod(first, at, lod).rgb, 0.0);
++		vec3 detail = abs(textureLod(first, at + vec2(step.x, 0.0), lod).rgb -
++				  textureLod(first, at - vec2(step.x, 0.0), lod).rgb) +
++			      abs(textureLod(first, at + vec2(0.0, step.y), lod).rgb -
++				  textureLod(first, at - vec2(0.0, step.y), lod).rgb);
++		vec3 variance = 2.0 * (noise.x * mean + noise.y * gain) * gain *
++				vec3(1.0, 0.6, 1.0) / float(1 << (2 * level));
++		/* Light may flicker, and detail does not fit exactly. */
++		vec3 slack = 0.03 * mean + 0.08 * detail;
++		variance += slack * slack;
++		most = max(most, dot(d * d / variance, vec3(1.0 / 3.0)));
++	}
++
++	result = vec4(1.0 - smoothstep(4.0, 10.0, most));
++}
++)";
++
++/* What moves reaches a little into its surroundings. */
++constexpr char kShrink[] = R"(
++uniform sampler2D trust;
++
++void main()
++{
++	ivec2 p = ivec2(gl_FragCoord.xy);
++	ivec2 last = textureSize(trust, 0) - 1;
++	float least = 1.0;
++	for (int y = -2; y <= 2; y++)
++		for (int x = -2; x <= 2; x++)
++			least = min(least, texelFetch(trust, clamp(p + ivec2(x, y), ivec2(0), last), 0).r);
++	result = vec4(least);
++}
++)";
++
++constexpr char kAdd[] = R"(
++uniform sampler2D image;
++uniform sampler2D trust;
++uniform sampler2D motion;
++
++void main()
++{
++	if (base) {
++		result = vec4(texelFetch(image, ivec2(gl_FragCoord.xy), 0).rgb, 1.0);
++		return;
++	}
++
++	vec2 at = gl_FragCoord.xy / vec2(size);
++	float weight = texture(trust, at).r;
++	if (weight < 0.01)
++		discard;
++
++	/* Bicubic (Catmull-Rom), which keeps the detail, without the corners */
++	vec2 p = gl_FragCoord.xy + texture(motion, at).rg;
++	vec2 centre = floor(p - 0.5) + 0.5;
++	vec2 f = p - centre;
++	vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
++	vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
++	vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
++	vec2 w3 = f * f * (-0.5 + 0.5 * f);
++	vec2 w12 = w1 + w2;
++	vec2 pixel = 1.0 / vec2(size);
++	vec2 p0 = (centre - 1.0) * pixel;
++	vec2 p12 = (centre + w2 / w12) * pixel;
++	vec2 p3 = (centre + 2.0) * pixel;
++
++	vec3 sum = texture(image, p12).rgb * w12.x * w12.y +
++		   texture(image, vec2(p12.x, p0.y)).rgb * w12.x * w0.y +
++		   texture(image, vec2(p0.x, p12.y)).rgb * w0.x * w12.y +
++		   texture(image, vec2(p3.x, p12.y)).rgb * w3.x * w12.y +
++		   texture(image, vec2(p12.x, p3.y)).rgb * w12.x * w3.y;
++	float total = w12.x * (w12.y + w0.y + w3.y) + w12.y * (w0.x + w3.x);
++	result = vec4(sum / total, 1.0) * weight;
++}
++)";
++
++constexpr char kDevelop[] = R"(
++uniform sampler2D sum;
++uniform sampler2D tone;
++uniform mat3 colour;
++
++/* See DebayerParams::toneLut. */
++float curve(float value)
++{
++	vec2 parts = texture(tone, vec2((sqrt(value) * 255.0 + 0.5) / 256.0, 0.5)).rg;
++	return (parts.r * 256.0 + parts.g) * 255.0 / 65535.0;
++}
++
++void main()
++{
++	vec4 v = texelFetch(sum, ivec2(gl_FragCoord.xy), 0);
++	vec3 rgb = clamp(colour * clamp(v.rgb / v.a, 0.0, 1.0), 0.0, 1.0);
++	result = vec4(curve(rgb.r), curve(rgb.g), curve(rgb.b), 1.0);
++}
++)";
++
++} /* namespace */
++
++class RawMerger::Gpu
++{
++public:
++	~Gpu();
++
++	bool start();
++	bool merge(std::span<const Picture> pictures, const Settings &settings, uint8_t *result);
++
++private:
++	struct Texture {
++		GLuint id = 0;
++		int width = 0;
++		int height = 0;
++	};
++
++	using Inputs = std::vector<std::pair<const char *, Texture>>;
++
++	bool build(const char *name, const char *shader);
++	Texture texture(int width, int height, GLenum format, bool smooth, int levels = 1);
++	void fill(const Texture &texture, GLenum format, GLenum type, const void *data);
++	void draw(const char *program, const Texture &output, const Inputs &inputs);
++	bool run(std::span<const Picture> pictures, const Settings &settings, uint8_t *result);
++
++	EGLDisplay display_ = EGL_NO_DISPLAY;
++	EGLContext context_ = EGL_NO_CONTEXT;
++	std::map<std::string, GLuint> programs_;
++	std::vector<GLuint> textures_;
++	GLuint framebuffer_ = 0;
++	bool complete_ = true;
++};
++
++RawMerger::Gpu::~Gpu()
++{
++	/* Takes all that belongs to it along */
++	if (context_ != EGL_NO_CONTEXT)
++		eglDestroyContext(display_, context_);
++}
++
++bool RawMerger::Gpu::start()
++{
++	display_ = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++	if (display_ == EGL_NO_DISPLAY || !eglInitialize(display_, nullptr, nullptr) ||
++	    !eglBindAPI(EGL_OPENGL_ES_API))
++		return false;
++
++	const EGLint configAttributes[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE };
++	EGLConfig config;
++	EGLint count = 0;
++	if (!eglChooseConfig(display_, configAttributes, &config, 1, &count) || !count)
++		return false;
++
++	const EGLint attributes[] = {
++		EGL_CONTEXT_MAJOR_VERSION, 3,
++		EGL_CONTEXT_MINOR_VERSION, 1,
++		EGL_NONE
++	};
++	context_ = eglCreateContext(display_, config, EGL_NO_CONTEXT, attributes);
++	if (context_ == EGL_NO_CONTEXT ||
++	    !eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, context_))
++		return false;
++
++	glGenFramebuffers(1, &framebuffer_);
++	glPixelStorei(GL_PACK_ALIGNMENT, 1);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++	glBlendFunc(GL_ONE, GL_ONE);
++
++	return build("unpack", kUnpack) && build("green", kGreen) && build("colour", kColour) &&
++	       build("difference", kDifference) && build("trust", kTrust) &&
++	       build("shrink", kShrink) && build("add", kAdd) && build("develop", kDevelop);
++}
++
++bool RawMerger::Gpu::build(const char *name, const char *shader)
++{
++	const GLuint program = glCreateProgram();
++	auto attach = [&](GLenum kind, std::initializer_list<const char *> parts) {
++		const GLuint id = glCreateShader(kind);
++		glShaderSource(id, parts.size(), parts.begin(), nullptr);
++		glCompileShader(id);
++		glAttachShader(program, id);
++		glDeleteShader(id);
++	};
++	attach(GL_VERTEX_SHADER, { kVertex });
++	attach(GL_FRAGMENT_SHADER, { kCommon, shader });
++	glLinkProgram(program);
++	programs_[name] = program;
++
++	GLint linked = 0;
++	glGetProgramiv(program, GL_LINK_STATUS, &linked);
++	return linked;
++}
++
++RawMerger::Gpu::Texture
++RawMerger::Gpu::texture(int width, int height, GLenum format, bool smooth, int levels)
++{
++	Texture texture{ 0, width, height };
++	glGenTextures(1, &texture.id);
++	textures_.push_back(texture.id);
++	glBindTexture(GL_TEXTURE_2D, texture.id);
++	const auto [order, type] = format == GL_R8 ? std::pair(GL_RED, GL_UNSIGNED_BYTE)
++				 : format == GL_R16F ? std::pair(GL_RED, GL_HALF_FLOAT)
++				 : format == GL_RG16F ? std::pair(GL_RG, GL_HALF_FLOAT)
++				 : format == GL_RGBA16F ? std::pair(GL_RGBA, GL_HALF_FLOAT)
++				 : std::pair(GL_RGBA, GL_UNSIGNED_BYTE);
++	glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, order, type, nullptr);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
++	const GLint filter = smooth ? GL_LINEAR : GL_NEAREST;
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
++			levels > 1 ? GL_LINEAR_MIPMAP_NEAREST : filter);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++	return texture;
++}
++
++void RawMerger::Gpu::fill(const Texture &texture, GLenum format, GLenum type, const void *data)
++{
++	glBindTexture(GL_TEXTURE_2D, texture.id);
++	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, texture.width, texture.height, format, type, data);
++}
++
++void RawMerger::Gpu::draw(const char *name, const Texture &output, const Inputs &inputs)
++{
++	const GLuint program = programs_[name];
++	glUseProgram(program);
++
++	int unit = 0;
++	for (const auto &[input, texture] : inputs) {
++		glActiveTexture(GL_TEXTURE0 + unit);
++		glBindTexture(GL_TEXTURE_2D, texture.id);
++		glUniform1i(glGetUniformLocation(program, input), unit++);
++	}
++	glActiveTexture(GL_TEXTURE0);
++
++	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, output.id, 0);
++	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++		complete_ = false;
++		return;
++	}
++	glViewport(0, 0, output.width, output.height);
++	glDrawArrays(GL_TRIANGLES, 0, 3);
++}
++
++bool RawMerger::Gpu::merge(std::span<const Picture> pictures, const Settings &settings,
++			   uint8_t *result)
++{
++	if (eglGetCurrentContext() != context_ &&
++	    !eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, context_))
++		return false;
++
++	complete_ = true;
++	const bool success = run(pictures, settings, result) && complete_ &&
++			     glGetError() == GL_NO_ERROR;
++
++	/* They are large, and the next photo may be far away. */
++	glDeleteTextures(textures_.size(), textures_.data());
++	textures_.clear();
++	eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++
++	return success;
++}
++
++bool RawMerger::Gpu::run(std::span<const Picture> pictures, const Settings &settings,
++			 uint8_t *result)
++{
++	const int width = settings.width, height = settings.height;
++	auto set = [&](const char *program, const char *name, float value) {
++		glUseProgram(programs_[program]);
++		glUniform1f(glGetUniformLocation(programs_[program], name), value);
++	};
++
++	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
++	glDisable(GL_BLEND);
++
++	for (const auto &[name, program] : programs_) {
++		glUseProgram(program);
++		auto at = [program = program](const char *uniform) {
++			return glGetUniformLocation(program, uniform);
++		};
++		glUniform2i(at("size"), width, height);
++		glUniform2i(at("firstRed"), settings.redX, settings.redY);
++		glUniform3fv(at("black"), 1, settings.black.data());
++		glUniform3fv(at("gains"), 1, settings.gains.data());
++		glUniform2f(at("noise"), settings.noiseScale, settings.noiseOffset);
++		glUniformMatrix3fv(at("colour"), 1, GL_TRUE, settings.colour.data());
++		glUniform1i(at("base"), 1);
++	}
++
++	const Texture lens = texture(settings.lensSize, settings.lensSize, GL_RGBA8, true);
++	fill(lens, GL_RGBA, GL_UNSIGNED_BYTE, settings.lens);
++	const Texture tone = texture(settings.toneSize, 1, GL_RGBA8, true);
++	fill(tone, GL_RGBA, GL_UNSIGNED_BYTE, settings.tone);
++
++	const Texture raw = texture(settings.stride, height, GL_R8, false);
++	const Texture light = texture(width, height, GL_R16F, false);
++	const Texture green = texture(width, height, GL_RG16F, false);
++	const Texture image = texture(width, height, GL_RGBA16F, true);
++	const Texture sum = texture(width, height, GL_RGBA16F, false);
++	const Texture first = texture(width / 2, height / 2, GL_RGBA16F, true, 5);
++	const Texture difference = texture(width / 2, height / 2, GL_RGBA16F, true, 5);
++	const Texture found = texture(width / 2, height / 2, GL_R8, true);
++	const Texture trust = texture(width / 2, height / 2, GL_R8, true);
++
++	auto develop = [&](const Picture &picture) {
++		fill(raw, GL_RED, GL_UNSIGNED_BYTE, picture.data);
++		set("unpack", "scale", picture.scale);
++		draw("unpack", light, { { "raw", raw }, { "lens", lens } });
++		draw("green", green, { { "light", light } });
++		draw("colour", image, { { "green", green } });
++	};
++	auto shrink = [](const Texture &texture) {
++		glBindTexture(GL_TEXTURE_2D, texture.id);
++		glGenerateMipmap(GL_TEXTURE_2D);
++	};
++
++	RawAligner aligner(width, height, settings.stride, settings.black[1]);
++	aligner.setBase(pictures[0].data);
++
++	/* The search for the next motion goes on while the GPU works. */
++	std::future<std::vector<float>> next;
++	auto search = [&](size_t i) {
++		if (i < pictures.size())
++			next = std::async(std::launch::async, [&aligner, &picture = pictures[i]]() {
++				return aligner.find(picture.data, picture.scale);
++			});
++	};
++	search(1);
++
++	develop(pictures[0]);
++	draw("difference", first, { { "image", image } });
++	shrink(first);
++	draw("add", sum, { { "image", image } });
++	glFlush();
++
++	const Texture motion = texture(aligner.columns(), aligner.rows(), GL_RG16F, true);
++	for (const char *program : { "difference", "add" }) {
++		glUseProgram(programs_[program]);
++		glUniform1i(glGetUniformLocation(programs_[program], "base"), 0);
++	}
++
++	for (size_t i = 1; i < pictures.size(); i++) {
++		const std::vector<float> tiles = next.get();
++		search(i + 1);
++
++		fill(motion, GL_RG, GL_FLOAT, tiles.data());
++		develop(pictures[i]);
++		draw("difference", difference,
++		     { { "image", image }, { "first", first }, { "motion", motion } });
++		shrink(difference);
++		draw("trust", found,
++		     { { "difference", difference }, { "first", first }, { "lens", lens } });
++		draw("shrink", trust, { { "trust", found } });
++
++		glEnable(GL_BLEND);
++		draw("add", sum, { { "image", image }, { "trust", trust }, { "motion", motion } });
++		glDisable(GL_BLEND);
++		glFlush();
++	}
++
++	const Texture output = texture(width, height, GL_RGBA8, false);
++	draw("develop", output, { { "sum", sum }, { "tone", tone } });
++	glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, result);
++
++	return true;
++}
++
++RawMerger::RawMerger() = default;
++RawMerger::~RawMerger() = default;
++
++bool RawMerger::merge(std::span<const Picture> pictures, const Settings &settings,
++		      uint8_t *result)
++{
++	if (pictures.empty())
++		return false;
++
++	if (!gpu_) {
++		gpu_ = std::make_unique<Gpu>();
++		if (!gpu_->start()) {
++			gpu_.reset();
++			return false;
++		}
++	}
++
++	return gpu_->merge(pictures, settings, result);
++}
+diff --git a/src/android/jpeg/raw_merge.h b/src/android/jpeg/raw_merge.h
+new file mode 100644
+index 0000000..1b7c87b
+--- /dev/null
++++ b/src/android/jpeg/raw_merge.h
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Merge raw pictures of one scene and develop the result
++ */
++
++#pragma once
++
++#include <array>
++#include <memory>
++#include <span>
++#include <stdint.h>
++
++class RawMerger
++{
++public:
++	struct Settings {
++		/* Of the raw pictures, 10 bits packed */
++		unsigned int width;
++		unsigned int height;
++		unsigned int stride;
++		/* The first red pixel */
++		unsigned int redX;
++		unsigned int redY;
++
++		/* The noise of a value x from 0 to 1 is sqrt(scale * x + offset). */
++		float noiseScale;
++		float noiseOffset;
++
++		/* How to develop, as in DebayerParams */
++		std::array<float, 3> black;
++		std::array<float, 3> gains;
++		std::array<float, 9> colour;
++		const uint8_t *lens;
++		unsigned int lensSize;
++		const uint8_t *tone;
++		unsigned int toneSize;
++	};
++
++	struct Picture {
++		const uint8_t *data;
++		/* To the exposure of the first picture */
++		float scale;
++	};
++
++	RawMerger();
++	~RawMerger();
++
++	/* The others are moved onto the first picture. RESULT has four bytes per pixel. */
++	bool merge(std::span<const Picture> pictures, const Settings &settings, uint8_t *result);
++
++private:
++	class Gpu;
++	std::unique_ptr<Gpu> gpu_;
++};
+diff --git a/src/android/meson.build b/src/android/meson.build
+index ee784a1..6c2eddc 100644
+--- a/src/android/meson.build
++++ b/src/android/meson.build
+@@ -10,6 +10,7 @@ endif
+ android_deps = [
+     dependency('libexif', required : get_option('android')),
+     dependency('libjpeg', required : get_option('android')),
++    dependency('egl', required : get_option('android')),
+     dependency('glesv2', required : get_option('android')),
+     libcamera_private,
+     libyuv_dep,
+diff --git a/src/ipa/softisp/algorithms/awb.cpp b/src/ipa/softisp/algorithms/awb.cpp
+index 55cc240..2ceb21e 100644
+--- a/src/ipa/softisp/algorithms/awb.cpp
++++ b/src/ipa/softisp/algorithms/awb.cpp
+@@ -223,6 +223,9 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 
+ 	awbAlgo_.process(context.activeState.awb, frameContext.awb, awbStats,
+ 			 kDefaultLux, metadata);
++	/* Also for the frames without statistics */
++	metadata.set(controls::ColourGains, { static_cast<float>(frameContext.awb.gains.r()),
++					      static_cast<float>(frameContext.awb.gains.b()) });
+ 	metadata.set(controls::DigitalGain, static_cast<float>(frameContext.digitalGain));
+ }
+ 
+diff --git a/src/ipa/softisp/softisp.cpp b/src/ipa/softisp/softisp.cpp
+index 167fc9b..64f8f4d 100644
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
+@@ -326,6 +326,9 @@ void IPASoftIsp::processStats(const uint32_t frame,
+ 	ControlList metadata(controls::controls);
+ 	for (const auto &algo : algorithms())
+ 		algo->process(context_, frame, frameContext, stats_, metadata);
++	metadata.set(controls::draft::DevelopParams,
++		     std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(params_),
++					      sizeof(*params_)));
+ 	metadataReady.emit(frame, metadata);
+ 
+ 	ControlList ctrls(context_.sensorControls);
+diff --git a/src/libcamera/control_ids_draft.yaml b/src/libcamera/control_ids_draft.yaml
+index a6be7fb..0e59dca 100644
+--- a/src/libcamera/control_ids_draft.yaml
++++ b/src/libcamera/control_ids_draft.yaml
+@@ -315,6 +315,14 @@ controls:
+         In metadata, whether the picture is one of these. Not all pipelines can
+         do it.
+ 
++  - DevelopParams:
++      type: uint8_t
++      direction: out
++      description: |
++        What the software ISP develops raw pictures with, as struct
++        DebayerParams. With it, others can develop them alike.
++      size: [n]
++
+   - FocusStack:
+       type: int32_t
+       direction: out
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 465e20e..86607be 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1830,6 +1830,7 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	/* Configure the converter if needed. */
+ 	std::vector<std::reference_wrapper<const StreamConfiguration>> outputCfgs;
+ 	data->useConversion_ = config->needConversion();
++	unsigned int inputBufferCount = kNumInternalBuffers;
+ 
+ 	data->rawStream_ = nullptr;
+ 	for (unsigned int i = 0; i < config->size(); ++i) {
+@@ -1841,8 +1842,10 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 		if (data->useConversion_ && !rawStream)
+ 			outputCfgs.push_back(cfg);
+ 
+-		if (rawStream)
++		if (rawStream) {
+ 			data->rawStream_ = &data->streams_[i];
++			inputBufferCount = cfg.bufferCount;
++		}
+ 	}
+ 
+ 	/* The camera works without them as well. */
+@@ -1862,7 +1865,7 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	inputCfg.pixelFormat = videoFormat.toPixelFormat();
+ 	inputCfg.size = pipeConfig->captureSize;
+ 	inputCfg.stride = captureFormat.planes[0].bpl;
+-	inputCfg.bufferCount = kNumInternalBuffers;
++	inputCfg.bufferCount = inputBufferCount;
+ 
+ 	if (data->converter_) {
+ 		return data->converter_->configure(inputCfg, outputCfgs);

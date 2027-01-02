@@ -1,0 +1,117 @@
+# Device nodes
+/dev/dri                                              u:object_r:gpu_device:s0
+/dev/dri/card[0-9]+                                   u:object_r:gpu_device:s0
+/dev/dri/renderD[0-9]+                                u:object_r:gpu_device:s0
+/dev/fastrpc-.*                                       u:object_r:fastrpc_device:s0
+/dev/media[0-9]+                                      u:object_r:media_device:s0
+/dev/v4l-subdev[0-9]+                                 u:object_r:video_device:s0
+/dev/video[0-9]+                                      u:object_r:video_device:s0
+/dev/qcom_rmtfs_mem.*                                 u:object_r:rmtfs_device:s0
+/dev/rfkill                                           u:object_r:rfkill_device:s0
+/dev/i2c-1                                             u:object_r:nfc_device:s0
+/dev/gpiochip7                                         u:object_r:nfc_device:s0
+# Labelled through the links that ueventd makes for each partition
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/(modemst1|modemst2|fsc) u:object_r:modem_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/fsg_[ab] u:object_r:fsg_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/(prod)?persist u:object_r:persist_ro_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/(hw|utags|utagsBackup|cid|carrier|kpan|devinfo|secdata|secdataBackup) u:object_r:identity_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/super u:object_r:super_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/userdata u:object_r:userdata_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/metadata u:object_r:metadata_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/misc u:object_r:misc_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/frp u:object_r:frp_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/(boot|vendor_boot|dtbo)_[ab] u:object_r:boot_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/recovery_[ab] u:object_r:recovery_block_device:s0
+/dev/block/sd[a-z]                                    u:object_r:ufs_disk_device:s0
+/dev/qseecom                                          u:object_r:tee_device:s0
+/dev/dma_heap/qcom,qseecom(-ta)?                      u:object_r:qseecom_heap_device:s0
+/dev/esfp0                                            u:object_r:fingerprint_sensor_device:s0
+/dev/bronco-usb-awake                                 u:object_r:bronco_usb_awake_fifo:s0
+
+# Services of this device
+/vendor/bin/bronco-radio                              u:object_r:bronco_radio_exec:s0
+/vendor/bin/bronco-usb-awake                          u:object_r:bronco_usb_awake_exec:s0
+/vendor/bin/bronco-wowlan                             u:object_r:bronco_wowlan_exec:s0
+/vendor/bin/bronco-protect                            u:object_r:bronco_protect_exec:s0
+/vendor/bin/modem-up                                  u:object_r:bronco_modem_exec:s0
+/vendor/bin/camera-modules                            u:object_r:camera_modules_exec:s0
+/vendor/bin/adsprpcd                                  u:object_r:adsprpcd_exec:s0
+/vendor/bin/audio-modules                             u:object_r:audio_modules_exec:s0
+/vendor/bin/speaker-calibration                       u:object_r:speaker_calibration_exec:s0
+/vendor/bin/video-modules                             u:object_r:video_modules_exec:s0
+/vendor/bin/bronco-clock                              u:object_r:bronco_clock_exec:s0
+/vendor/bin/qsee-timed                                u:object_r:qsee_timed_exec:s0
+/vendor/bin/hexagonrpcd                               u:object_r:hexagonrpcd_exec:s0
+/vendor/bin/hw/android\.hardware\.camera\.provider-service\.bronco            u:object_r:hal_camera_default_exec:s0
+/vendor/bin/hw/android\.hardware\.composer\.hwc3-service\.drm                 u:object_r:hal_graphics_composer_default_exec:s0
+/vendor/bin/hw/android\.hardware\.graphics\.allocator-service\.minigbm        u:object_r:hal_graphics_allocator_default_exec:s0
+/vendor/bin/hw/android\.hardware\.gatekeeper-service\.qsee                    u:object_r:hal_gatekeeper_default_exec:s0
+/vendor/bin/hw/android\.hardware\.security\.keymint-service-qti               u:object_r:hal_keymint_default_exec:s0
+/vendor/bin/hw/android\.hardware\.biometrics\.fingerprint-service\.bronco     u:object_r:hal_fingerprint_default_exec:s0
+/vendor/bin/hw/android\.hardware\.media\.c2-service-v4l2                      u:object_r:mediacodec_exec:s0
+/vendor/bin/hw/android\.hardware\.sensors-service\.bronco                     u:object_r:hal_sensors_default_exec:s0
+/vendor/bin/hw/android\.hardware\.power-service\.bronco                    u:object_r:hal_power_default_exec:s0
+/vendor/bin/hw/android\.hardware\.nfc-service\.bronco                    u:object_r:hal_nfc_default_exec:s0
+/vendor/bin/hw/android\.hardware\.vibrator-service\.bronco                    u:object_r:hal_vibrator_default_exec:s0
+/vendor/bin/hw/android\.hardware\.boot-service\.qti                 u:object_r:hal_bootctl_default_exec:s0
+/vendor/bin/hw/radio-hal-open                         u:object_r:hal_radio_default_exec:s0
+
+# Driver settings that a service uses
+/sys/devices/platform/soc@0/[0-9a-f]+\.remoteproc/remoteproc(/.*)?                     u:object_r:sysfs_remoteproc:s0
+/sys/devices/platform/soc@0/ae00000\.display-subsystem/.*/backlight(/.*)?              u:object_r:sysfs_backlight:s0
+/sys/devices/platform/soc@0/ae00000\.display-subsystem/.*/finger_light              u:object_r:sysfs_finger_light:s0
+/sys/devices/platform/soc@0/ac1[56]000\.cci/i2c-[0-9]+/[0-9]+-005[01]/eeprom           u:object_r:sysfs_camera_eeprom:s0
+/sys/devices/platform/soc@0/9c0000\.geniqup/990000\.spi/.*/spi0\.0/(double_tap_wake|udfps_enabled|udfps_pressed) u:object_r:sysfs_touch_wake:s0
+/sys/devices/platform/soc@0/ae00000\.display-subsystem/ae01000\.display-controller/uevent u:object_r:sysfs_gpu:s0
+/sys/devices/platform/soc@0/1d84000\.ufshc/.*/block(/.*)?                              u:object_r:sysfs_devices_block:s0
+/sys/devices/platform/soc@0/.*/video4linux(/.*)?                                       u:object_r:sysfs_video:s0
+/sys/devices/platform/soc@0/3250000\.soundwire(/.*)?                                   u:object_r:sysfs_audio_bus:s0
+/sys/devices/platform/soc@0/a600000\.usb/udc(/.*)?                                     u:object_r:sysfs_udc_state:s0
+/sys/devices/platform/soc@0/3d00000\.gpu(/.*)?                                         u:object_r:sysfs_gpu:s0
+/sys/devices/platform/soc@0/c400000\.spmi/.*/leds(/.*)?                                u:object_r:sysfs_leds:s0
+/sys/devices/platform/soc@0/c400000\.spmi/.*/rtc(/.*)?                                 u:object_r:sysfs_rtc:s0
+/sys/devices/platform/soc@0/c400000\.spmi/.*/rtc/.*/wakeup[0-9]+(/.*)?                u:object_r:sysfs_wakeup:s0
+/sys/devices/platform/soc@0/1c00000\.pcie/.*/net(/.*)?                                 u:object_r:sysfs_net:s0
+/sys/devices/platform/pmic-glink/.*/power_supply(/.*)?                                 u:object_r:sysfs_batteryinfo:s0
+/sys/devices/platform/soc@0/1c00000\.pcie/.*/ieee80211(/.*)?                           u:object_r:sysfs_net:s0
+/sys/devices/platform/pmic-glink/.*/power_supply/.*/wakeup[0-9]+(/.*)?                 u:object_r:sysfs_wakeup:s0
+/sys/devices/platform/.*/wakeup/wakeup[0-9]+(/.*)?                                     u:object_r:sysfs_wakeup:s0
+
+/sys/devices/platform/[0-9a-f]+\.memory(/.*)?                                         u:object_r:sysfs_rmtfs:s0
+
+# Files
+/vendor/bin/rmtfs                                     u:object_r:rmtfs_exec:s0
+/vendor/bin/tqftpserv                                 u:object_r:tqftpserv_exec:s0
+/mnt/vendor/rmtfs(/.*)?                       u:object_r:vendor_modem_ram_file:s0
+/data/vendor/tmp/tqftpserv(/.*)?              u:object_r:vendor_modem_data_file:s0
+/vendor/firmware(/.*)?                                u:object_r:vendor_firmware_file:s0
+/data/vendor/time(/.*)?                               u:object_r:vendor_clock_data_file:s0
+/data/vendor/audio(/.*)?                              u:object_r:vendor_audio_data_file:s0
+
+# Graphics libraries that Android loads into apps, with all they link to.
+/vendor/lib64/android\.hardware\.common-V2-ndk\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/android\.hardware\.graphics\.allocator-V2-ndk\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/android\.hardware\.graphics\.common-V7-ndk\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/android\.hardware\.graphics\.common@1\.0\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/android\.hardware\.graphics\.common@1\.1\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/android\.hardware\.graphics\.common@1\.2\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/android\.hardware\.graphics\.mapper@2\.0\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/android\.hardware\.graphics\.mapper@2\.1\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/android\.hardware\.graphics\.mapper@3\.0\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/android\.hardware\.graphics\.mapper@4\.0\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/hw/gralloc\.minigbm\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/hw/mapper\.minigbm\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/hw/vulkan\.freedreno\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/libbase\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/libc\+\+\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/libcutils\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/libdmabufheap\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/libdrm\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/libgralloctypes\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/libhardware\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/libhidlbase\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/libminigbm_gralloc\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/libminigbm_gralloc4_utils\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/libutils\.so u:object_r:same_process_hal_file:s0
+/vendor/lib64/libz\.so u:object_r:same_process_hal_file:s0
+/vendor/bin/hw/gnss-hal-open u:object_r:hal_gnss_default_exec:s0

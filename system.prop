@@ -1,0 +1,2 @@
+# Mainline has no full ashmem driver: use memfd for every app, also older ones.
+sys.use_memfd=true

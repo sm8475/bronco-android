@@ -1,0 +1,11 @@
+# File server for the audio DSP.
+type adsprpcd, domain;
+type adsprpcd_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(adsprpcd)
+allow adsprpcd fastrpc_device:chr_file rw_file_perms;
+# It watches /dev for its device.
+allow adsprpcd device:dir { r_dir_perms watch };
+allow adsprpcd mnt_vendor_file:dir search;
+r_dir_file(adsprpcd, vendor_dsp_file)
+# The DSP cannot reach memory of the system heap, so the driver must allocate it.
+dontaudit adsprpcd dmabuf_system_heap_device:chr_file r_file_perms;

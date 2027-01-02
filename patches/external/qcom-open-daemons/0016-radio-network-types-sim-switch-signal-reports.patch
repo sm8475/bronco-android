@@ -1,0 +1,874 @@
+Subject: [PATCH] radio-hal: keep the network types, SIM switch, quiet signal
+
+The modem forgets the allowed network types while the radio is off, and
+again when a SIM becomes active. It then
+tried 5G on the one network that takes a roaming SIM on LTE, got it
+forbidden, and searched without end and without sleep. Set the types before
+the radio goes on, and whenever the modem reports a change.
+
+Android's switch for a SIM was answered but ignored: end the provisioning
+session, or start it again.
+
+setIndicationFilter was ignored too, so each change of the signal woke the
+phone.
+---
+diff --git a/crates/ril-core/src/startup.rs b/crates/ril-core/src/startup.rs
+--- a/crates/ril-core/src/startup.rs
++++ b/crates/ril-core/src/startup.rs
+@@ -10,14 +10,15 @@
+ /// UIM Register Events mask: card status changes.
+ pub const UIM_EVENTS: u32 = uim::event::CARD_STATUS;
+ 
+-/// NAS Register Indications: serving system, system info (the network can
++/// NAS Register Indications: network selection settings, serving system, system info (the network can
+ /// start or stop offering IMS voice while the registration stays the
+-/// same), signal info and network rejects.
+-pub fn nas_indications() -> IndicationRegistration {
++/// same), signal info if `signal` and network rejects.
++pub fn nas_indications(signal: bool) -> IndicationRegistration {
+     IndicationRegistration {
++        system_selection_preference: Some(true),
+         serving_system: Some(true),
+         system_info: Some(true),
+-        signal_info: Some(true),
++        signal_info: Some(signal),
+         network_reject: Some((true, false)),
+         ..Default::default()
+     }
+@@ -43,13 +44,15 @@
+ 
+     #[test]
+     fn requests_encode() {
+-        let reg = nas_indications().encode();
++        let reg = nas_indications(true).encode();
+         // Serving system (0x13), system info (0x18), signal info (0x19) and
+         // network reject (0x21: enable, don't suppress System Info),
+         // nothing else.
+         assert_eq!(
+             reg,
+-            vec![0x13, 1, 0, 1, 0x18, 1, 0, 1, 0x19, 1, 0, 1, 0x21, 2, 0, 1, 0]
++            vec![
++                0x10, 1, 0, 1, 0x13, 1, 0, 1, 0x18, 1, 0, 1, 0x19, 1, 0, 1, 0x21, 2, 0, 1, 0
++            ]
+         );
+         let th = signal_thresholds().encode().unwrap();
+         assert!(th.starts_with(&[0x10, 5, 0, 4]));
+diff --git a/daemons/radio-hal/gen/gen_hal.py b/daemons/radio-hal/gen/gen_hal.py
+--- a/daemons/radio-hal/gen/gen_hal.py
++++ b/daemons/radio-hal/gen/gen_hal.py
+@@ -47,6 +47,7 @@
+         "supplyIccPinForApp", "supplyIccPin2ForApp", "supplyIccPukForApp",
+         "supplyIccPuk2ForApp", "changeIccPinForApp", "changeIccPin2ForApp",
+         "getFacilityLockForApp", "setFacilityLockForApp", "areUiccApplicationsEnabled",
++        "enableUiccApplications",
+         "iccOpenLogicalChannel", "iccCloseLogicalChannel",
+         "iccCloseLogicalChannelWithSessionInfo", "iccTransmitApduLogicalChannel",
+         "iccTransmitApduBasicChannel",
+@@ -54,6 +55,7 @@
+     "IRadioNetwork": {
+         "setResponseFunctions", "getVoiceRegistrationState", "getDataRegistrationState",
+         "getOperator", "getSignalStrength", "setSignalStrengthReportingCriteria",
++        "setIndicationFilter",
+         "getVoiceRadioTechnology", "getNetworkSelectionMode",
+         "getAllowedNetworkTypesBitmap", "getUsageSetting", "setUsageSetting",
+     },
+diff --git a/daemons/radio-hal/src/radio.rs b/daemons/radio-hal/src/radio.rs
+--- a/daemons/radio-hal/src/radio.rs
++++ b/daemons/radio-hal/src/radio.rs
+@@ -186,6 +186,7 @@
+     /// `IRadioSimIndication.simStatusChanged` and
+     /// `IRadioConfigIndication.simSlotsStatusChanged` with `slot`.
+     fn sim_status_changed(&self, slot: &SlotStatus);
++    fn uicc_enabled_changed(&self, on: bool);
+     /// `IRadioNetworkIndication.networkStateChanged`.
+     fn network_state_changed(&self);
+     /// `IRadioNetworkIndication.currentSignalStrength`.
+@@ -216,6 +217,9 @@
+     fn sim_status_changed(&self, slot: &SlotStatus) {
+         (**self).sim_status_changed(slot)
+     }
++    fn uicc_enabled_changed(&self, on: bool) {
++        (**self).uicc_enabled_changed(on)
++    }
+     fn network_state_changed(&self) {
+         (**self).network_state_changed()
+     }
+@@ -557,6 +561,14 @@
+     /// (once per insertion; cleared when the card or the modem goes).
+     provision_sent: bool,
+     thresholds: nas::SignalThresholds,
++    /// Whether the modem reports signal changes ([`Radio::set_signal_reports`]).
++    signal_reports: bool,
++    /// Whether Android wants the SIM in use ([`Radio::set_uicc_enabled`]).
++    uicc_enabled: bool,
++    /// The radio was switched on for an emergency call.
++    emergency_power: bool,
++    /// The modem went online: the network types are to be checked.
++    modes_due: bool,
+     sms_route: SmsRoute,
+     /// The last MT message given to Android with an ack outstanding.
+     pending_ack: Option<PendingAck>,
+@@ -621,6 +633,10 @@
+             sub_ready: false,
+             provision_sent: false,
+             thresholds: startup::signal_thresholds(),
++            signal_reports: true,
++            uicc_enabled: true,
++            emergency_power: false,
++            modes_due: false,
+             sms_route: SmsRoute::Unknown,
+             pending_ack: None,
+             broadcast: (false, Vec::new()),
+@@ -700,7 +716,7 @@
+         warn(
+             "NAS Register Indications",
+             c.nas
+-                .register_indications(&startup::nas_indications(), TIMEOUT),
++                .register_indications(&startup::nas_indications(self.signal_reports), TIMEOUT),
+         );
+         warn(
+             "NAS Config Signal Info",
+@@ -714,11 +730,7 @@
+         }
+ 
+         self.rats = None;
+-        if let Some(modes) = self.allowed_modes {
+-            if let Err(e) = self.apply_modes(modes) {
+-                warn!("allowed network types: error {e}");
+-            }
+-        }
++        self.restore_modes();
+         let c = self.clients.as_mut().expect("just set");
+         match c.dms.revision(TIMEOUT) {
+             Ok(r) => {
+@@ -879,6 +891,9 @@
+                 }
+             }
+             if msgs.is_empty() {
++                if std::mem::take(&mut self.modes_due) {
++                    self.restore_modes();
++                }
+                 return;
+             }
+             let mut system_info = false;
+@@ -891,6 +906,11 @@
+                     self.on_voice(&m);
+                     continue;
+                 }
++                // With a SIM the modem takes up its own network types again.
++                if s == Svc::Nas && m.msg_id() == nas::msg::GET_SYSTEM_SELECTION_PREFERENCE {
++                    self.modes_due = true;
++                    continue;
++                }
+                 if s == Svc::Nas && m.msg_id() == nas::msg::SYSTEM_INFO {
+                     system_info = true;
+                     continue;
+@@ -993,6 +1013,13 @@
+                     if self.mode != Some(*m) {
+                         info!("operating mode {} ({m})", dms::operating_mode::name(*m));
+                     }
++                    // It can go online by itself, after a low power that ended
++                    // its shutting down.
++                    if *m == dms::operating_mode::ONLINE
++                        && !matches!(self.mode, None | Some(dms::operating_mode::ONLINE))
++                    {
++                        self.modes_due = true;
++                    }
+                     self.mode = Some(*m);
+                     self.mode_poll = modem::is_transient(*m).then(|| Instant::now() + MODE_POLL);
+                     if *m == dms::operating_mode::ONLINE {
+@@ -1086,10 +1113,11 @@
+     /// (or SIM) if the modem hasn't (ril-core's
+     /// `sim::provisioning_target`). The card status indications that
+     /// follow bring the application's real state (PIN, READY).
+-    fn provision(&mut self) {
++    /// If Android has switched the SIM off, ends the session instead.
++    fn provision(&mut self) -> i32 {
+         let slot = self.state.config().slot;
+         let Some(card) = self.card.as_ref() else {
+-            return;
++            return error::NONE;
+         };
+         let present = card
+             .cards
+@@ -1097,17 +1125,42 @@
+             .is_some_and(|c| c.state == uim::card_state::PRESENT);
+         if !present {
+             self.provision_sent = false;
+-            return;
++            return error::NONE;
+         }
+         if self.provision_sent {
+-            return;
++            return error::NONE;
++        }
++        if !self.uicc_enabled {
++            if !card.index_gw_primary.get().is_some_and(|(c, _)| c == slot) {
++                return error::NONE;
++            }
++            let Some(c) = self.clients.as_mut() else {
++                return error::RADIO_NOT_AVAILABLE;
++            };
++            self.provision_sent = true;
++            info!("SIM switched off: ending the primary GW session");
++            return match c.uim.change_provisioning_session(
++                uim::session_type::PRIMARY_GW_PROVISIONING,
++                false,
++                channel::qmi_slot(slot),
++                &[],
++                TIMEOUT,
++            ) {
++                Ok(()) => error::NONE,
++                Err(e) => {
++                    warn!("UIM Change Provisioning Session: {e}");
++                    // Again at the next card status.
++                    self.provision_sent = false;
++                    radio_error_of(&e)
++                }
++            };
+         }
+         let Some((idx, app)) = sim::provisioning_target(card, slot) else {
+-            return;
++            return error::NONE;
+         };
+         let (ty, state, aid) = (app.app_type, app.state, app.aid.clone());
+         let Some(c) = self.clients.as_mut() else {
+-            return;
++            return error::RADIO_NOT_AVAILABLE;
+         };
+         self.provision_sent = true;
+         info!(
+@@ -1123,7 +1176,9 @@
+             TIMEOUT,
+         ) {
+             warn!("UIM Change Provisioning Session: {e}");
++            return radio_error_of(&e);
+         }
++        error::NONE
+     }
+ 
+     fn dispatch(&self, n: &Notification) {
+@@ -1167,7 +1222,9 @@
+                 self.cell_info_changed.set(true);
+             }
+             Notification::CurrentSignalStrength(s) => {
+-                self.cb.current_signal_strength(s);
++                if self.signal_reports {
++                    self.cb.current_signal_strength(s);
++                }
+                 self.cell_info_changed.set(true);
+             }
+         }
+@@ -1436,24 +1493,40 @@
+     /// low power). A failure is judged by ril-core's
+     /// `modem::after_set_failure`: `DEVICE_NOT_READY` answers the error now
+     /// and tries again later ([`Radio::retry_power`]).
+-    pub fn set_radio_power(&mut self, on: bool) -> i32 {
++    pub fn set_radio_power(&mut self, on: bool, emergency: bool) -> i32 {
+         self.power_retry = None;
++        self.emergency_power = emergency;
+         if self.clients.is_none() {
+             return error::RADIO_NOT_AVAILABLE;
+         }
+         if let Some(m) = self.read_mode() {
+             if modem::power_satisfied(on, m) {
++                if on {
++                    self.restore_modes();
++                }
+                 self.drain();
+                 return error::NONE;
+             }
+         }
+-        let (e, outcome) = self.set_mode(modem::operating_mode_for_power(on));
++        let (e, outcome) = if on {
++            self.go_online()
++        } else {
++            self.set_mode(modem::operating_mode_for_power(on))
++        };
+         if outcome == modem::PowerOutcome::RetryLater {
+             self.schedule_power_retry(0, Instant::now());
+         }
+         e
+     }
+ 
++    /// The modem forgets the network types while it is off. A try on 5G can
++    /// get a network forbidden that takes the SIM on LTE, so it must know them
++    /// when it starts to search.
++    fn go_online(&mut self) -> (i32, modem::PowerOutcome) {
++        self.restore_modes();
++        self.set_mode(dms::operating_mode::ONLINE)
++    }
++
+     /// When the pending power retry is due, if any; the service loop
+     /// waits at most until then.
+     pub fn power_retry_due(&self) -> Option<Instant> {
+@@ -1472,7 +1545,7 @@
+             return;
+         }
+         info!("DMS Set Operating Mode online: retry {}", r.attempt + 1);
+-        let (_, outcome) = self.set_mode(dms::operating_mode::ONLINE);
++        let (_, outcome) = self.go_online();
+         if outcome == modem::PowerOutcome::RetryLater {
+             self.schedule_power_retry(r.attempt + 1, now);
+         }
+@@ -1504,6 +1577,7 @@
+                 if self.shutting_down_polls == 2 {
+                     info!("still shutting down: asking for low power once");
+                     self.set_mode(dms::operating_mode::LOW_POWER);
++                    self.restore_modes();
+                 }
+             }
+             _ => self.mode_poll = Some(now + MODE_POLL),
+@@ -1938,6 +2012,79 @@
+             .cell_info_list(self.serving_registration(), self.state.signal_strength());
+     }
+ 
++    /// `setIndicationFilter`: Android wants no signal reports while the
++    /// screen is off; each one would wake the phone. Kept and sent again
++    /// after a modem restart. When they are wanted again, the signal is read
++    /// at once, because the last one known may be old.
++    pub fn set_signal_reports(&mut self, on: bool) -> i32 {
++        let c = match self.clients() {
++            Ok(c) => c,
++            Err(e) => {
++                self.signal_reports = on;
++                return e;
++            }
++        };
++        let r = c
++            .nas
++            .register_indications(&startup::nas_indications(on), TIMEOUT);
++        // If refused, this stays as the modem has it: reports or reads on request.
++        if r.is_ok() {
++            self.signal_reports = on;
++        }
++        // Older reports first, they must not replace the fresh one.
++        self.drain();
++        if on {
++            self.read_signal();
++        }
++        match r {
++            Ok(()) => error::NONE,
++            Err(e) => {
++                warn!("NAS Register Indications: {e}");
++                radio_error_of(&e)
++            }
++        }
++    }
++
++    fn read_signal(&mut self) {
++        match self.clients.as_mut().map(|c| c.nas.signal_info(TIMEOUT)) {
++            Some(Ok(s)) => self.apply(Event::SignalInfo(s)),
++            Some(Err(e)) => warn!("NAS Get Signal Info: {e}"),
++            None => {}
++        }
++        self.drain();
++    }
++
++    /// Android asks for the signal: without reports the last one is old.
++    pub fn refresh_signal(&mut self) {
++        if !self.signal_reports {
++            self.read_signal();
++        }
++    }
++
++    /// `enableUiccApplications`: without a provisioning session the modem
++    /// uses the SIM for nothing, so a SIM that no network takes stops its
++    /// search for one. Android keeps the choice for each SIM and sends it again.
++    pub fn set_uicc_enabled(&mut self, on: bool) -> i32 {
++        if let Err(e) = self.clients() {
++            return e;
++        }
++        let was = self.uicc_enabled;
++        self.uicc_enabled = on;
++        self.provision_sent = false;
++        let r = self.provision();
++        self.drain();
++        if r != error::NONE {
++            self.uicc_enabled = was;
++        } else if on != was {
++            self.cb.uicc_enabled_changed(on);
++        }
++        r
++    }
++
++    pub fn uicc_enabled(&self) -> bool {
++        self.uicc_enabled
++    }
++
+     /// `setSignalStrengthReportingCriteria`: NAS Config Signal Info with
+     /// [`thresholds_from`]. Kept and sent again after a modem restart.
+     pub fn set_signal_criteria(&mut self, infos: &[ThresholdInfo]) -> i32 {
+@@ -2092,8 +2239,8 @@
+     }
+ 
+     /// `setAllowedNetworkTypesBitmap`: the modem searches only these
+-    /// [`nas::rat_mode`]s, until it restarts (no NV write); [`Radio::attach`]
+-    /// then sets them again.
++    /// [`nas::rat_mode`]s, until it is off or restarts (no NV write); then
++    /// they are set again.
+     pub fn set_allowed_modes(&mut self, wanted: u16) -> i32 {
+         match self.apply_modes(wanted) {
+             Ok(()) => {
+@@ -2104,6 +2251,23 @@
+         }
+     }
+ 
++    /// What Android chose before this service started, for the first search.
++    pub fn set_modes_at_attach(&mut self, modes: Option<u16>) {
++        self.allowed_modes = modes;
++    }
++
++    /// Not for an emergency call: it may use every network, and must not wait.
++    fn restore_modes(&mut self) {
++        if self.emergency_power {
++            return;
++        }
++        if let Some(modes) = self.allowed_modes {
++            if let Err(e) = self.apply_modes(modes) {
++                warn!("allowed network types: error {e}");
++            }
++        }
++    }
++
+     fn apply_modes(&mut self, wanted: u16) -> Result<(), i32> {
+         let modes = wanted & self.supported_modes()?;
+         if modes == 0 {
+@@ -3323,7 +3487,7 @@
+             .log()
+             .contains(&Cb::Radio(RadioState::Unavailable)));
+         // Requests while detached.
+-        assert_eq!(r.set_radio_power(true), error::RADIO_NOT_AVAILABLE);
++        assert_eq!(r.set_radio_power(true, false), error::RADIO_NOT_AVAILABLE);
+         assert_eq!(r.imei().unwrap_err(), error::RADIO_NOT_AVAILABLE);
+         // The cached firmware version still answers.
+         assert_eq!(r.baseband_version().unwrap(), "MPSS.TEST.1");
+@@ -3371,7 +3535,7 @@
+         m.dms.reply(SET, ok(&[]));
+         m.dms.reply_once(GET, mode_tlvs(LOW_POWER, None));
+         m.dms.reply(GET, mode_tlvs(ONLINE, None));
+-        assert_eq!(r.set_radio_power(true), error::NONE);
++        assert_eq!(r.set_radio_power(true, false), error::NONE);
+         assert_eq!(m.dms.payloads(SET), vec![vec![0x01, 1, 0, ONLINE]]);
+         assert_eq!(r.state().radio_state(), RadioState::On);
+     }
+@@ -3448,18 +3612,18 @@
+         m.dms.reply_once(GET, mode_tlvs(ONLINE, None));
+         m.dms.reply(SET, ok(&[]));
+         m.dms.reply(GET, mode_tlvs(LOW_POWER, None));
+-        assert_eq!(r.set_radio_power(false), error::NONE);
++        assert_eq!(r.set_radio_power(false, false), error::NONE);
+         assert_eq!(r.state().radio_state(), RadioState::Off);
+         assert_eq!(m.dms.payloads(SET), vec![vec![0x01, 1, 0, LOW_POWER]]);
+         // Already in low power: nothing sent.
+-        assert_eq!(r.set_radio_power(false), error::NONE);
++        assert_eq!(r.set_radio_power(false, false), error::NONE);
+         assert_eq!(set_modes(&m), vec![LOW_POWER]);
+         // "No effect" is success.
+         m.dms.reply_once(SET, fail(error_code::NO_EFFECT, &[]));
+-        assert_eq!(r.set_radio_power(true), error::NONE);
++        assert_eq!(r.set_radio_power(true, false), error::NONE);
+         // Another failure is answered, with no retry.
+         m.dms.reply_once(SET, fail(error_code::INTERNAL, &[]));
+-        assert_eq!(r.set_radio_power(true), error::MODEM_ERR);
++        assert_eq!(r.set_radio_power(true, false), error::MODEM_ERR);
+         assert_eq!(r.power_retry_due(), None);
+     }
+ 
+@@ -3480,12 +3644,12 @@
+             assert_eq!(r.state().radio_state(), RadioState::Off);
+             assert!(r.callbacks().log().contains(&Cb::Radio(RadioState::Off)));
+             assert_eq!(r.baseband_version().unwrap(), "MPSS.TEST.1");
+-            assert_eq!(r.set_radio_power(false), error::NONE);
++            assert_eq!(r.set_radio_power(false, false), error::NONE);
+             assert!(m.dms.payloads(SET).is_empty());
+             // Online can't work from there (a reset is needed): one
+             // try, the error answered, no retry.
+             m.dms.reply(SET, fail(error_code::DEVICE_NOT_READY, &[]));
+-            assert_eq!(r.set_radio_power(true), error::MODEM_ERR);
++            assert_eq!(r.set_radio_power(true, false), error::MODEM_ERR);
+             assert_eq!(set_modes(&m), vec![ONLINE]);
+             assert_eq!(r.power_retry_due(), None);
+             assert_eq!(r.state().radio_state(), RadioState::Off);
+@@ -3502,7 +3666,7 @@
+         m.dms.reply_once(GET, mode_tlvs(ONLINE, None));
+         m.dms.reply(SET, fail(error_code::INVALID_TRANSITION, &[]));
+         m.dms.reply(GET, mode_tlvs(OFFLINE, None));
+-        assert_eq!(r.set_radio_power(false), error::NONE);
++        assert_eq!(r.set_radio_power(false, false), error::NONE);
+         assert_eq!(r.state().radio_state(), RadioState::Off);
+     }
+ 
+@@ -3520,7 +3684,7 @@
+         let mut r = m.radio();
+         assert_eq!(r.state().radio_state(), RadioState::Off);
+         m.dms.reply(SET, fail(error_code::DEVICE_NOT_READY, &[]));
+-        assert_eq!(r.set_radio_power(true), error::MODEM_ERR);
++        assert_eq!(r.set_radio_power(true, false), error::MODEM_ERR);
+         let due = r.power_retry_due().expect("retry scheduled");
+         // Not due yet: nothing sent.
+         r.retry_power(due - Duration::from_millis(1));
+@@ -3550,7 +3714,7 @@
+             .reply(uim::msg::GET_CARD_STATUS, ok(&card_status_tlv(None)));
+         let mut r = m.radio();
+         m.dms.reply(SET, fail(error_code::DEVICE_NOT_READY, &[]));
+-        r.set_radio_power(true);
++        r.set_radio_power(true, false);
+         while let Some(due) = r.power_retry_due() {
+             r.retry_power(due);
+         }
+@@ -3559,14 +3723,14 @@
+         // Radio off from Android cancels a pending retry.
+         m.dms
+             .reply_once(SET, fail(error_code::DEVICE_NOT_READY, &[]));
+-        r.set_radio_power(true);
++        r.set_radio_power(true, false);
+         assert!(r.power_retry_due().is_some());
+-        r.set_radio_power(false);
++        r.set_radio_power(false, false);
+         assert_eq!(r.power_retry_due(), None);
+         // So does the modem leaving.
+         m.dms
+             .reply_once(SET, fail(error_code::DEVICE_NOT_READY, &[]));
+-        r.set_radio_power(true);
++        r.set_radio_power(true, false);
+         r.detach();
+         assert_eq!(r.power_retry_due(), None);
+     }
+@@ -3589,7 +3753,7 @@
+         m.dms.reply_once(GET, mode_tlvs(PERSISTENT_LOW_POWER, None));
+         m.dms.reply_once(GET, mode_tlvs(PERSISTENT_LOW_POWER, None));
+         m.dms.reply(GET, mode_tlvs(ONLINE, None));
+-        assert_eq!(r.set_radio_power(true), error::NONE);
++        assert_eq!(r.set_radio_power(true, false), error::NONE);
+         assert_eq!(set_modes(&m), vec![ONLINE, LOW_POWER, ONLINE]);
+         assert_eq!(r.state().radio_state(), RadioState::On);
+     }
+@@ -3945,6 +4109,92 @@
+     }
+ 
+     #[test]
++    fn signal_reports_follow_the_filter() {
++        let m = Modem::new();
++        m.no_sim_online();
++        let mut r = m.radio();
++        let sent = || m.nas.payloads(nas::msg::REGISTER_INDICATIONS);
++        assert_eq!(r.set_signal_reports(false), error::NONE);
++        assert_eq!(
++            sent().last(),
++            Some(&startup::nas_indications(false).encode())
++        );
++        // A restarted modem gets the same again.
++        r.attach(m.clients());
++        assert_eq!(
++            sent().last(),
++            Some(&startup::nas_indications(false).encode())
++        );
++        let reads = m.nas.payloads(nas::msg::GET_SIGNAL_INFO).len();
++        assert_eq!(r.set_signal_reports(true), error::NONE);
++        assert_eq!(
++            sent().last(),
++            Some(&startup::nas_indications(true).encode())
++        );
++        assert_eq!(m.nas.payloads(nas::msg::GET_SIGNAL_INFO).len(), reads + 1);
++        // Read on request only while there are no reports.
++        r.refresh_signal();
++        assert_eq!(m.nas.payloads(nas::msg::GET_SIGNAL_INFO).len(), reads + 1);
++        assert_eq!(r.set_signal_reports(false), error::NONE);
++        r.refresh_signal();
++        assert_eq!(m.nas.payloads(nas::msg::GET_SIGNAL_INFO).len(), reads + 2);
++    }
++
++    #[test]
++    fn sim_switched_off_and_on() {
++        let m = Modem::new();
++        m.dms
++            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, 0]));
++        m.uim.reply(
++            uim::msg::GET_CARD_STATUS,
++            ok(&card_status_tlv_gw(Some(USIM_READY), 0x0000)),
++        );
++        m.uim.reply(uim::msg::CHANGE_PROVISIONING_SESSION, ok(&[]));
++        let mut r = m.radio();
++        let sent = || m.uim.payloads(uim::msg::CHANGE_PROVISIONING_SESSION);
++        assert!(sent().is_empty());
++        assert_eq!(r.set_uicc_enabled(false), error::NONE);
++        assert!(!r.uicc_enabled());
++        // Primary GW, deactivate, no application.
++        assert_eq!(sent(), vec![vec![0x01, 2, 0, 0, 0]]);
++        // The card without a session stays as it is.
++        let off = card_status_tlv_gw(
++            Some((app_state::DETECTED, pin_state::NOT_INITIALIZED)),
++            0xffff,
++        );
++        m.uim.indicate(uim::msg::CARD_STATUS, &off);
++        r.process(Svc::Uim);
++        assert_eq!(sent().len(), 1);
++        // A restarted modem starts the session by itself.
++        r.detach();
++        r.attach(m.clients());
++        assert_eq!(sent().len(), 2);
++        assert_eq!(sent()[1], vec![0x01, 2, 0, 0, 0]);
++        m.uim.indicate(uim::msg::CARD_STATUS, &off);
++        r.process(Svc::Uim);
++        assert_eq!(r.set_uicc_enabled(true), error::NONE);
++        assert_eq!(sent().len(), 3);
++        assert_eq!(sent()[2][..5], [0x01, 2, 0, 0, 1]);
++        // Refused: Android hears it, and the switch stays.
++        m.uim.indicate(
++            uim::msg::CARD_STATUS,
++            &card_status_tlv_gw(Some(USIM_READY), 0x0000),
++        );
++        r.process(Svc::Uim);
++        m.uim
++            .reply(uim::msg::CHANGE_PROVISIONING_SESSION, vec![2, 4, 0, 1, 0, 3, 0]);
++        assert_ne!(r.set_uicc_enabled(false), error::NONE);
++        assert!(r.uicc_enabled());
++        let switched: Vec<_> = r
++            .cb
++            .log()
++            .into_iter()
++            .filter(|c| matches!(c, Cb::SimSwitch(_)))
++            .collect();
++        assert_eq!(switched, [Cb::SimSwitch(false), Cb::SimSwitch(true)]);
++    }
++
++    #[test]
+     fn errors_map() {
+         assert_eq!(
+             radio_error_of(&qmi::Error::ServiceGone),
+@@ -4418,6 +4668,57 @@
+     }
+ 
+     #[test]
++    fn allowed_network_types_after_power_off() {
++        use dms::operating_mode::{LOW_POWER, ONLINE};
++        use nas::rat_mode::*;
++        let set = nas::msg::SET_SYSTEM_SELECTION_PREFERENCE;
++        let m = Modem::new();
++        m.no_sim_online();
++        m.dms
++            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, LOW_POWER]));
++        let caps = [
++            0x01, 16, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 2, 5, 0x04, 0x05, 0x08, 0x0a, 0x01,
++        ];
++        m.dms.reply(qmi::dms::msg::GET_CAPABILITIES, ok(&caps));
++        m.dms.reply(dms::msg::SET_OPERATING_MODE, ok(&[]));
++        let all = (GSM | UMTS | LTE | NR5G).to_le_bytes();
++        m.nas.reply(
++            nas::msg::GET_SYSTEM_SELECTION_PREFERENCE,
++            ok(&[0x11, 2, 0, all[0], all[1]]),
++        );
++        m.nas.reply(set, ok(&[]));
++        let mut r = m.radio();
++        r.set_modes_at_attach(Some(GSM | UMTS | LTE));
++        let request = vec![0x11, 2, 0, 0x1c, 0x00, 0x17, 1, 0, 0x00];
++        // Before the modem goes online, and after it if they got lost.
++        m.dms
++            .reply(dms::msg::GET_OPERATING_MODE, ok(&[0x01, 1, 0, ONLINE]));
++        r.go_online();
++        assert_eq!(m.nas.payloads(set), vec![request.clone(), request.clone()]);
++        // Nothing for an emergency call, and again once it is over.
++        assert_eq!(r.set_radio_power(true, true), error::NONE);
++        assert_eq!(m.nas.payloads(set).len(), 2);
++        assert_eq!(r.set_radio_power(true, false), error::NONE);
++        assert_eq!(m.nas.payloads(set).len(), 3);
++        // The modem goes online by itself.
++        for mode in [LOW_POWER, ONLINE, ONLINE] {
++            m.dms
++                .indicate(dms::msg::EVENT_REPORT, &[0x14, 1, 0, mode]);
++            r.process(Svc::Dms);
++        }
++        assert_eq!(m.nas.payloads(set).len(), 4);
++        // It takes up its own types with a SIM, then reports ours.
++        let get = nas::msg::GET_SYSTEM_SELECTION_PREFERENCE;
++        m.nas.indicate(get, &[0x11, 2, 0, all[0], all[1]]);
++        r.process(Svc::Nas);
++        assert_eq!(m.nas.payloads(set).len(), 5);
++        m.nas.reply(get, ok(&[0x11, 2, 0, 0x1c, 0x00]));
++        m.nas.indicate(get, &[0x11, 2, 0, 0x1c, 0x00]);
++        r.process(Svc::Nas);
++        assert_eq!(m.nas.payloads(set).len(), 5);
++    }
++
++    #[test]
+     fn network_selection_mode() {
+         let get = nas::msg::GET_SYSTEM_SELECTION_PREFERENCE;
+         let set = nas::msg::SET_SYSTEM_SELECTION_PREFERENCE;
+diff --git a/daemons/radio-hal/src/testutil.rs b/daemons/radio-hal/src/testutil.rs
+--- a/daemons/radio-hal/src/testutil.rs
++++ b/daemons/radio-hal/src/testutil.rs
+@@ -199,6 +199,7 @@
+     Radio(RadioState),
+     /// Card state of the slot status passed.
+     Sim(i32),
++    SimSwitch(bool),
+     Network,
+     Signal,
+     CellInfo,
+@@ -242,6 +243,9 @@
+     fn sim_status_changed(&self, slot: &SlotStatus) {
+         self.push(Cb::Sim(slot.card_state));
+     }
++    fn uicc_enabled_changed(&self, on: bool) {
++        self.push(Cb::SimSwitch(on));
++    }
+     fn network_state_changed(&self) {
+         self.push(Cb::Network);
+     }
+diff --git a/daemons/radio-hal/src/hal/generated.rs b/daemons/radio-hal/src/hal/generated.rs
+--- a/daemons/radio-hal/src/hal/generated.rs
++++ b/daemons/radio-hal/src/hal/generated.rs
+@@ -120,7 +120,7 @@
+         self.h_changeIccPinForApp(_arg_serial, _arg_oldPin, _arg_newPin, _arg_aid)
+     }
+     fn r#enableUiccApplications(&self, _arg_serial: i32, _arg_enable: bool) -> binder::Result<()> {
+-        self.respond(|r| r.r#enableUiccApplicationsResponse(&info(_arg_serial, error::NONE)))
++        self.h_enableUiccApplications(_arg_serial, _arg_enable)
+     }
+     fn r#getAllowedCarriers(&self, _arg_serial: i32) -> binder::Result<()> {
+         self.respond(|r| r.r#getAllowedCarriersResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), &Default::default(), Default::default()))
+@@ -290,7 +290,7 @@
+         self.h_setCellInfoListRate(_arg_serial, _arg_rate)
+     }
+     fn r#setIndicationFilter(&self, _arg_serial: i32, _arg_indicationFilter: i32) -> binder::Result<()> {
+-        self.respond(|r| r.r#setIndicationFilterResponse(&info(_arg_serial, error::NONE)))
++        self.h_setIndicationFilter(_arg_serial, _arg_indicationFilter)
+     }
+     fn r#setLinkCapacityReportingCriteria(&self, _arg_serial: i32, _arg_hysteresisMs: i32, _arg_hysteresisDlKbps: i32, _arg_hysteresisUlKbps: i32, _arg_thresholdsDownlinkKbps: &[i32], _arg_thresholdsUplinkKbps: &[i32], _arg_accessNetwork: android_hardware_radio::aidl::android::hardware::radio::AccessNetwork::AccessNetwork) -> binder::Result<()> {
+         self.respond(|r| r.r#setLinkCapacityReportingCriteriaResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+diff --git a/daemons/radio-hal/src/hal/handwritten.rs b/daemons/radio-hal/src/hal/handwritten.rs
+--- a/daemons/radio-hal/src/hal/handwritten.rs
++++ b/daemons/radio-hal/src/hal/handwritten.rs
+@@ -142,15 +142,15 @@
+         &self,
+         serial: i32,
+         on: bool,
+-        _for_emergency_call: bool,
++        for_emergency_call: bool,
+         _preferred_for_emergency_call: bool,
+     ) -> binder::Result<()> {
+-        let e = self.slot.with(|r| r.set_radio_power(on));
++        let e = self.slot.with(|r| r.set_radio_power(on, for_emergency_call));
+         self.respond(|r| r.r#setRadioPowerResponse(&info(serial, e)))
+     }
+ 
+     pub(super) fn h_requestShutdown(&self, serial: i32) -> binder::Result<()> {
+-        let e = self.slot.with(|r| r.set_radio_power(false));
++        let e = self.slot.with(|r| r.set_radio_power(false, false));
+         self.respond(|r| r.r#requestShutdownResponse(&info(serial, e)))
+     }
+ }
+@@ -385,7 +385,13 @@
+     }
+ 
+     pub(super) fn h_areUiccApplicationsEnabled(&self, serial: i32) -> binder::Result<()> {
+-        self.respond(|r| r.r#areUiccApplicationsEnabledResponse(&info(serial, error::NONE), true))
++        let on = self.slot.with(|r| r.uicc_enabled());
++        self.respond(|r| r.r#areUiccApplicationsEnabledResponse(&info(serial, error::NONE), on))
++    }
++
++    pub(super) fn h_enableUiccApplications(&self, serial: i32, on: bool) -> binder::Result<()> {
++        let e = self.slot.with(|r| r.set_uicc_enabled(on));
++        self.respond(|r| r.r#enableUiccApplicationsResponse(&info(serial, e)))
+     }
+ }
+ 
+@@ -432,14 +438,16 @@
+     }
+ 
+     pub(super) fn h_getSignalStrength(&self, serial: i32) -> binder::Result<()> {
+-        let s = self
+-            .slot
+-            .with(|r| convert::signal_strength(r.state().signal_strength()));
++        let s = self.slot.with(|r| {
++            r.refresh_signal();
++            convert::signal_strength(r.state().signal_strength())
++        });
+         self.respond(|r| r.r#getSignalStrengthResponse(&info(serial, error::NONE), &s))
+     }
+ 
+     pub(super) fn h_getCellInfoList(&self, serial: i32) -> binder::Result<()> {
+         let cells = self.slot.with(|r| {
++            r.refresh_signal();
+             convert::cell_info(r.serving_registration(), r.state().signal_strength())
+         });
+         self.respond(|r| r.r#getCellInfoListResponse(&info(serial, error::NONE), &cells))
+@@ -460,6 +468,12 @@
+         self.respond(|r| r.r#setSignalStrengthReportingCriteriaResponse(&info(serial, e)))
+     }
+ 
++    pub(super) fn h_setIndicationFilter(&self, serial: i32, filter: i32) -> binder::Result<()> {
++        // IndicationFilter::SIGNAL_STRENGTH
++        let e = self.slot.with(|r| r.set_signal_reports(filter & 1 != 0));
++        self.respond(|r| r.r#setIndicationFilterResponse(&info(serial, e)))
++    }
++
+     pub(super) fn h_getVoiceRadioTechnology(&self, serial: i32) -> binder::Result<()> {
+         let t = self.slot.with(|r| r.voice_radio_technology());
+         self.respond(|r| {
+@@ -492,7 +506,11 @@
+     }
+ 
+     pub(super) fn h_setAllowedNetworkTypesBitmap(&self, serial: i32, raf: i32) -> binder::Result<()> {
+-        let e = self.slot.with(|r| r.set_allowed_modes(modes_of(raf)));
++        let modes = modes_of(raf);
++        let e = self.slot.with(|r| r.set_allowed_modes(modes));
++        if e == error::NONE {
++            super::set_property(super::MODES_PROP, &modes.to_string());
++        }
+         self.respond(|r| r.r#setAllowedNetworkTypesBitmapResponse(&info(serial, e)))
+     }
+ 
+diff --git a/daemons/radio-hal/src/hal/mod.rs b/daemons/radio-hal/src/hal/mod.rs
+--- a/daemons/radio-hal/src/hal/mod.rs
++++ b/daemons/radio-hal/src/hal/mod.rs
+@@ -91,6 +91,15 @@
+         }
+     }
+ 
++    fn uicc_enabled_changed(&self, on: bool) {
++        if let Some(i) = get(&self.sim) {
++            check(
++                "uiccApplicationsEnablementChanged",
++                i.r#uiccApplicationsEnablementChanged(UNSOLICITED, on),
++            );
++        }
++    }
++
+     fn sim_status_changed(&self, slot: &SlotStatus) {
+         if let Some(i) = get(&self.sim) {
+             check("simStatusChanged", i.r#simStatusChanged(UNSOLICITED));
+@@ -269,6 +278,24 @@
+     }
+ }
+ 
++/// The network types Android chose last, for the first search after a start.
++const MODES_PROP: &str = "persist.vendor.radio.open.modes";
++
++fn set_property(name: &str, value: &str) {
++    use core::ffi::{c_char, c_int};
++    extern "C" {
++        // bionic <sys/system_properties.h>.
++        fn __system_property_set(name: *const c_char, value: *const c_char) -> c_int;
++    }
++    let (Ok(n), Ok(v)) = (std::ffi::CString::new(name), std::ffi::CString::new(value)) else {
++        return;
++    };
++    // SAFETY: both are valid C strings for the call.
++    if unsafe { __system_property_set(n.as_ptr(), v.as_ptr()) } != 0 {
++        warn!("{name} not set");
++    }
++}
++
+ /// A system property's value, `""` if unset.
+ fn property(name: &str) -> String {
+     use core::ffi::{c_char, c_int};
+@@ -309,6 +336,7 @@
+     let mut radio = Radio::new(config, ind.clone());
+     // Data-centric unless the property says otherwise (#222): without
+     // IMS voice a voice-centric modem gives up LTE.
++    radio.set_modes_at_attach(property(MODES_PROP).parse().ok());
+     radio.set_usage_at_attach(crate::radio::usage_at_attach(&property(
+         "persist.vendor.radio.open.usage",
+     )));

@@ -1,0 +1,193 @@
+Subject: [PATCH] radio-hal: wait for a cell before an emergency call fails
+
+Android dials as soon as the radio is on. If the modem refuses without a
+cell, wait up to 15 s for one and dial once more.
+---
+diff --git a/daemons/radio-hal/README.md b/daemons/radio-hal/README.md
+index ca7a14d..a0e418a 100644
+--- a/daemons/radio-hal/README.md
++++ b/daemons/radio-hal/README.md
+@@ -295,10 +295,9 @@ only). The log line `emergency dial: plan ..., error ...` has no number.
+ `dial` also drops the CLIR prefix for 112 and 911. Host-tested against the
+ mock modem only. **Nobody can show safely that this modem accepts type 9 or
+ that a network takes the call**; no real emergency call has been made.
+-Not done yet: waiting for service after the radio was switched on (from
+-airplane mode Android dials as soon as the radio is on, without waiting for a
+-cell: `TelephonyConnectionService.isOkToCall` leaves that to `emergencyDial`
+-on HAL 1.4 and later, so today the modem may refuse it), a Voice
++After airplane mode Android dials as soon as the radio is on: if the modem
++refuses without a cell, the service waits up to 15 s for one and dials once
++more. Not done yet: a Voice
+ client of its own for emergencies (today one missing QMI service or a slow
+ request can delay or block it), `getLastCallFailCause`, the SIM's EF_ECC
+ list (none is sent, so Android uses 112/911 and its database).
+diff --git a/daemons/radio-hal/src/hal/handwritten.rs b/daemons/radio-hal/src/hal/handwritten.rs
+index 63dd301..8585663 100644
+--- a/daemons/radio-hal/src/hal/handwritten.rs
++++ b/daemons/radio-hal/src/hal/handwritten.rs
+@@ -732,15 +732,13 @@ impl RadioVoice {
+         known_intent: bool,
+         is_testing: bool,
+     ) -> binder::Result<()> {
+-        let e = self.slot.with(|r| {
+-            r.emergency_dial(
+-                &d.r#address,
+-                routing.0,
+-                known_intent,
+-                is_testing,
+-                categories,
+-            )
+-        });
++        let e = self.slot.emergency_dial(
++            &d.r#address,
++            routing.0,
++            known_intent,
++            is_testing,
++            categories,
++        );
+         self.respond(|r| r.r#emergencyDialResponse(&info(serial, e)))
+     }
+ 
+diff --git a/daemons/radio-hal/src/radio.rs b/daemons/radio-hal/src/radio.rs
+index 434f83d..6bbc46e 100644
+--- a/daemons/radio-hal/src/radio.rs
++++ b/daemons/radio-hal/src/radio.rs
+@@ -2184,6 +2184,18 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
+         }
+     }
+ 
++    /// Whether the modem is on a cell, with full or limited service.
++    pub fn has_cell(&self) -> bool {
++        use ril_core::aidl::RegState::*;
++        let v = self.state.voice_registration().reg_state;
++        v.is_registered()
++            || self.state.data_registration().reg_state.is_registered()
++            || matches!(
++                v,
++                NotRegMtNotSearchingOpEm | NotRegMtSearchingOpEm | RegDeniedEm | UnknownEm
++            )
++    }
++
+     /// `emergencyDial` (doha_android#295): plan from
+     /// [`calls::emergency_plan`], executed by [`run_emergency_plan`].
+     /// `categories` and `urns` are ignored (AIDL allows that; URNs are IMS
+diff --git a/daemons/radio-hal/src/service.rs b/daemons/radio-hal/src/service.rs
+index 732bb52..95118f6 100644
+--- a/daemons/radio-hal/src/service.rs
++++ b/daemons/radio-hal/src/service.rs
+@@ -6,7 +6,7 @@
+ //! services leave.
+ 
+ use crate::data::DataPlatform;
+-use crate::radio::{Callbacks, Clients, Radio, Svc, TIMEOUT};
++use crate::radio::{error, Callbacks, Clients, Radio, Svc, TIMEOUT};
+ use crate::rmnet::{Links, Rtnl};
+ use qmi::{dms, dpm, nas, qos, uim, voice, wda, wds, wms};
+ use ril_core::data::{DataCallResult, DataProfile};
+@@ -27,6 +27,33 @@ const VOICE_WAIT: Duration = Duration::from_millis(500);
+ /// the waiting thread notices that the modem left.
+ const VOICE_RETRY: Duration = Duration::from_secs(5);
+ 
++/// How long an emergency call the modem refused waits for a cell.
++const CELL_WAIT: Duration = Duration::from_secs(15);
++const CELL_POLL: Duration = Duration::from_millis(250);
++
++/// Runs `dial` (the `RadioError` and whether there was a cell). Only a
++/// refusal by the modem without a cell is tried again, and only once: after
++/// any other failure the call may exist.
++fn dial_when_camped(
++    dial: impl Fn() -> (i32, bool),
++    has_cell: impl Fn() -> bool,
++    wait: Duration,
++    poll: Duration,
++) -> i32 {
++    let (e, cell) = dial();
++    if cell || e != error::MODEM_ERR {
++        return e;
++    }
++    let end = Instant::now() + wait;
++    while !has_cell() {
++        if Instant::now() >= end {
++            return e;
++        }
++        std::thread::sleep(poll);
++    }
++    dial().0
++}
++
+ /// One slot's radio behind a mutex, plus an eventfd that wakes the modem
+ /// thread when a binder thread saw the modem leave.
+ pub struct Shared<C: Callbacks + Send> {
+@@ -69,6 +96,27 @@ impl<C: Callbacks + Send> Shared<C> {
+         v
+     }
+ 
++    /// `emergencyDial`. Android dials as soon as the radio is on. A modem
++    /// that refuses because it has no cell yet is asked once more when it
++    /// has one; the lock is free meanwhile, so that it can be found.
++    pub fn emergency_dial(
++        &self,
++        address: &str,
++        routing: i32,
++        known_intent: bool,
++        is_testing: bool,
++        categories: i32,
++    ) -> i32 {
++        let dial = || {
++            self.with(|r| {
++                let cell = r.has_cell();
++                let e = r.emergency_dial(address, routing, known_intent, is_testing, categories);
++                (e, cell)
++            })
++        };
++        dial_when_camped(dial, || self.with(|r| r.has_cell()), CELL_WAIT, CELL_POLL)
++    }
++
+     /// `sendSms`: the radio's lock is held for the checks and for applying
+     /// the answer, not for the wait on the network (up to 45 s), which
+     /// would block every other request (doha_android#228).
+@@ -330,3 +378,44 @@ impl DataPlatform<qrtr::Socket> for SysData {
+         &mut self.links
+     }
+ }
++
++#[cfg(test)]
++mod emergency_tests {
++    use super::*;
++    use crate::radio::error::{INTERNAL_ERR, MODEM_ERR, NONE, OPERATION_NOT_ALLOWED};
++    use std::cell::Cell;
++
++    /// The answers in order, whether there was a cell, and the checks until
++    /// there is one; the result and the number of dials.
++    fn run(answers: &[i32], cell: bool, checks: u32) -> (i32, usize) {
++        let (dials, left) = (Cell::new(0), Cell::new(checks));
++        let e = dial_when_camped(
++            || {
++                dials.set(dials.get() + 1);
++                (answers[dials.get() - 1], cell)
++            },
++            || {
++                left.set(left.get().saturating_sub(1));
++                left.get() == 0
++            },
++            Duration::from_millis(50),
++            Duration::from_millis(1),
++        );
++        (e, dials.get())
++    }
++
++    #[test]
++    fn only_a_refusal_without_a_cell_is_dialed_again() {
++        assert_eq!(run(&[NONE], false, 3), (NONE, 1));
++        assert_eq!(run(&[MODEM_ERR], true, 3), (MODEM_ERR, 1));
++        assert_eq!(run(&[INTERNAL_ERR], false, 3), (INTERNAL_ERR, 1));
++        assert_eq!(
++            run(&[OPERATION_NOT_ALLOWED], false, 3),
++            (OPERATION_NOT_ALLOWED, 1)
++        );
++        assert_eq!(run(&[MODEM_ERR, NONE], false, 3), (NONE, 2));
++        assert_eq!(run(&[MODEM_ERR, MODEM_ERR], false, 3), (MODEM_ERR, 2));
++        // No cell in time.
++        assert_eq!(run(&[MODEM_ERR], false, u32::MAX), (MODEM_ERR, 1));
++    }
++}

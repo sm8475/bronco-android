@@ -1,0 +1,37 @@
+cc_binary {
+    name: "android.hardware.camera.provider-service.bronco",
+    vendor: true,
+    relative_install_path: "hw",
+    srcs: ["main.cpp"],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+    header_libs: ["libhardware_headers"],
+    shared_libs: ["libbinder_ndk", "libcamera_metadata", "libcutils", "libdl", "liblog"],
+    static_libs: [
+        "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.device-V4-ndk",
+        "android.hardware.camera.metadata-V3-ndk",
+        "android.hardware.camera.provider-V4-ndk",
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "android.hardware.graphics.common-V7-ndk",
+        "libbase",
+        "libfmq",
+    ],
+    required: ["camera-modules", "camera_hal.yaml", "libcamera-hal"],
+    init_rc: ["camera-bronco.rc"],
+    vintf_fragments: ["android.hardware.camera.provider.bronco.xml"],
+}
+
+sh_binary {
+    name: "camera-modules",
+    vendor: true,
+    src: "camera-modules.sh",
+    filename: "camera-modules",
+}
+
+prebuilt_etc {
+    name: "camera_hal.yaml",
+    vendor: true,
+    src: "camera_hal.yaml",
+    sub_dir: "libcamera",
+}

@@ -1,0 +1,9 @@
+# Keeps the phone awake while a computer is connected.
+bronco_script(bronco_usb_awake)
+r_dir_file(bronco_usb_awake, sysfs_batteryinfo)
+r_dir_file(bronco_usb_awake, sysfs_udc_state)
+wakelock_use(bronco_usb_awake)
+type_transition bronco_usb_awake device:fifo_file bronco_usb_awake_fifo;
+allow bronco_usb_awake device:dir { add_name write };
+allow bronco_usb_awake bronco_usb_awake_fifo:fifo_file create_file_perms;
+r_dir_file(bronco_usb_awake, sysfs_udc)

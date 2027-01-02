@@ -1,0 +1,16 @@
+# The sensor DSP and its FastRPC device appear during module loading.
+on property:init.svc.vendor.modules=stopped
+    wait /dev/fastrpc-sdsp 5
+    start vendor.hexagonrpcd-sdsp
+
+# It ends when the sensor processor crashes and must be back for its new start.
+service vendor.hexagonrpcd-sdsp /vendor/bin/hexagonrpcd -f /dev/fastrpc-sdsp -d sdsp -s -R /vendor/etc/sensors/hexagonfs
+    user system
+    group system
+    disabled
+
+service vendor.sensors-default /vendor/bin/hw/android.hardware.sensors-service.bronco
+    class hal
+    user system
+    group system
+    capabilities BLOCK_SUSPEND

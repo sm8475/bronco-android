@@ -1,0 +1,881 @@
+Subject: [PATCH] android: preview and videos on the GPU
+
+The processor scaled and converted each picture for the screen and the video
+encoder. Let the GPU do that, straight into their buffers. The processor remains
+the fallback.
+
+Where no photo can come of a picture, develop only every other pixel, a quarter
+of the work. Zoomed pictures and those that a photo may be merged from stay
+complete.
+---
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index f3b1c33..c79df4c 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -62,6 +62,9 @@ struct DebayerParams {
+ 
+ 	/* Autofocus moves the lens and needs the sharpness of every frame. */
+ 	bool focusing = false;
++
++	/* Develop every other pixel, into the top left quarter of the buffer. */
++	bool halfSize = false;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+index 519607f..44f98be 100644
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -82,9 +82,11 @@ public:
+ 
+ 	void queueRequest(const uint32_t frame, const ControlList &controls);
+ 	int queueBuffers(uint32_t frame, FrameBuffer *input,
+-			 const std::map<const Stream *, FrameBuffer *> &outputs);
++			 const std::map<const Stream *, FrameBuffer *> &outputs,
++			 bool halfSize = false);
++	bool supportsHalfSize() const;
+ 
+-	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output);
++	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, bool halfSize);
+ 
+ 	void configurePhase(const Size &size, unsigned int stride, unsigned int blackLevel);
+ 	void queuePhaseBuffer(FrameBuffer *buffer);
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index ac6d793..a9fd101 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -713,6 +713,35 @@ int CameraDevice::selectSource(const Camera3RequestDescriptor &descriptor)
+ 	return full ? queueSeries(descriptor) : 0;
+ }
+ 
++/*
++ * Whether a source picture of half the size is enough: for the preview and for
++ * videos, unless they are enlarged or a photo may be made of it.
++ */
++bool CameraDevice::wantsHalfSource(const Camera3RequestDescriptor &descriptor) const
++{
++	const Size &source = config_->at(0).size;
++	const Size half = source / 2;
++
++	if (rawPool_ || source != capabilities_.sourceSize())
++		return false;
++
++	for (const CameraStream &stream : streams_) {
++		if (stream.camera3Stream()->format == HAL_PIXEL_FORMAT_BLOB &&
++		    (lastGain_ >= kMinMergeGain || flash_.busy()))
++			return false;
++	}
++
++	return std::all_of(descriptor.buffers_.begin(), descriptor.buffers_.end(), [&](const auto &b) {
++		const camera3_stream_t *s = b.stream->camera3Stream();
++		if (s->format == HAL_PIXEL_FORMAT_BLOB)
++			return false;
++		const SourceCrop crop = sourceCrop(descriptor.settings_, capabilities_.sourceSize(),
++						   half, { s->width, s->height });
++		return crop.source.width >= crop.place.width &&
++		       crop.source.height >= crop.place.height;
++	});
++}
++
+ /* The source picture for a request */
+ int CameraDevice::addSource(Camera3RequestDescriptor *descriptor)
+ {
+@@ -1591,11 +1620,15 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
+ 	if (ret)
+ 		return ret;
+ 
++	const ControlInfoMap &supported = camera_->controls();
++	if (sharedSource && supported.find(&controls::draft::HalfSizeOutput) != supported.end())
++		descriptor->request_->controls().set(controls::draft::HalfSizeOutput,
++						     wantsHalfSource(*descriptor));
++
+ 	if (descriptor->settings_.isValid())
+ 		flash_.request(descriptor->settings_, descriptor->frameNumber_);
+ 
+ 	/* The light of a photo is no reason to focus again. */
+-	const ControlInfoMap &supported = camera_->controls();
+ 	if (supported.find(&controls::AfPause) != supported.end())
+ 		descriptor->request_->controls().set(controls::AfPause,
+ 						     flash_.busy() ? controls::AfPauseDeferred
+@@ -1729,6 +1762,8 @@ void CameraDevice::requestComplete(Request *request)
+ 	}
+ 
+ 	if (descriptor->sourceBuffer_) {
++		if (request->metadata().get(controls::draft::HalfSizeOutput).value_or(false))
++			descriptor->sourceSize_ = descriptor->sourceSize_ / 2;
+ 		keepSource(descriptor);
+ 		addPhotoMetadata(descriptor);
+ 	}
+@@ -1826,7 +1861,8 @@ void CameraDevice::keepSource(Camera3RequestDescriptor *descriptor)
+ 	const bool photos = std::any_of(streams_.begin(), streams_.end(), [](const CameraStream &s) {
+ 		return s.camera3Stream()->format == HAL_PIXEL_FORMAT_BLOB;
+ 	});
+-	if (!photos || (gain < kMinMergeGain && !full)) {
++	const bool half = metadata.get(controls::draft::HalfSizeOutput).value_or(false);
++	if (!photos || half || (gain < kMinMergeGain && !full)) {
+ 		recentSources_.clear();
+ 		return;
+ 	}
+diff --git a/src/android/camera_device.h b/src/android/camera_device.h
+index b5a80ee..8ea7882 100644
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -106,6 +106,7 @@ private:
+ 	int processControls(Camera3RequestDescriptor *descriptor);
+ 	int selectSource(const Camera3RequestDescriptor &descriptor);
+ 	bool wantsFullSource(const Camera3RequestDescriptor &descriptor);
++	bool wantsHalfSource(const Camera3RequestDescriptor &descriptor) const;
+ 	int addSource(Camera3RequestDescriptor *descriptor);
+ 	int queue(std::unique_ptr<Camera3RequestDescriptor> descriptor);
+ 	int queueSeries(const Camera3RequestDescriptor &photo);
+diff --git a/src/android/camera_stream.cpp b/src/android/camera_stream.cpp
+index d436a01..fd22d01 100644
+--- a/src/android/camera_stream.cpp
++++ b/src/android/camera_stream.cpp
+@@ -354,6 +354,9 @@ void CameraStream::PostProcessorWorker::run()
+ 		locker.lock();
+ 		state_ = State::Stopped;
+ 	}
++
++	locker.unlock();
++	postProcessor_->finish();
+ }
+ 
+ void CameraStream::PostProcessorWorker::flush()
+diff --git a/src/android/meson.build b/src/android/meson.build
+index e62d5a1..ee784a1 100644
+--- a/src/android/meson.build
++++ b/src/android/meson.build
+@@ -10,6 +10,7 @@ endif
+ android_deps = [
+     dependency('libexif', required : get_option('android')),
+     dependency('libjpeg', required : get_option('android')),
++    dependency('glesv2', required : get_option('android')),
+     libcamera_private,
+     libyuv_dep,
+ ]
+@@ -36,6 +37,7 @@ android_hal_sources = files([
+     'raw/colour.cpp',
+     'raw/noise.cpp',
+     'raw/post_processor_raw.cpp',
++    'yuv/gpu_scaler.cpp',
+     'yuv/post_processor_rgb.cpp',
+     'yuv/post_processor_yuv.cpp'
+ ])
+diff --git a/src/android/post_processor.h b/src/android/post_processor.h
+index b504a37..f1309e2 100644
+--- a/src/android/post_processor.h
++++ b/src/android/post_processor.h
+@@ -28,6 +28,8 @@ public:
+ 	virtual int configure(const libcamera::StreamConfiguration &inCfg,
+ 			      const libcamera::StreamConfiguration &outCfg) = 0;
+ 	virtual void process(Camera3RequestDescriptor::StreamBuffer *streamBuffer) = 0;
++	/* The last call from the thread that processes */
++	virtual void finish() {}
+ 
+ 	libcamera::Signal<Camera3RequestDescriptor::StreamBuffer *, Status> processComplete;
+ };
+diff --git a/src/android/yuv/gpu_scaler.cpp b/src/android/yuv/gpu_scaler.cpp
+new file mode 100644
+index 0000000..a7296e4
+--- /dev/null
++++ b/src/android/yuv/gpu_scaler.cpp
+@@ -0,0 +1,316 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Crop, scale and convert an RGB picture to NV12 on the GPU
++ */
++
++#include "gpu_scaler.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <errno.h>
++#include <span>
++#include <string.h>
++#include <string>
++#include <sys/stat.h>
++#include <vector>
++
++#include <libcamera/base/log.h>
++
++using namespace libcamera;
++
++LOG_DECLARE_CATEGORY(RGBPost)
++
++namespace {
++
++/* As many as the camera and the app have in use */
++constexpr size_t kMostBuffers = 16;
++
++constexpr char kVertexShader[] = R"(
++attribute vec2 corner;
++
++void main(void)
++{
++	gl_Position = vec4(corner, 0.0, 1.0);
++}
++)";
++
++/* Crop and scale. The picture is large, so this reads it only once. */
++constexpr char kScaleShader[] = R"(
++precision highp float;
++
++uniform sampler2D picture;
++uniform vec4 map;	/* from output pixels to the texture: offset, factor */
++uniform vec4 bounds;	/* centres of the outermost pixels of the picture */
++uniform vec4 place;	/* output pixels that the picture covers */
++uniform float taps;	/* in each direction */
++
++void main(void)
++{
++	vec2 pixel = gl_FragCoord.xy;
++	vec3 rgb = vec3(0.0);
++
++	if (all(greaterThan(pixel, place.xy)) && all(lessThan(pixel, place.zw))) {
++		for (float y = 0.5; y < 4.0; y++) {
++			if (y > taps)
++				break;
++			for (float x = 0.5; x < 4.0; x++) {
++				if (x > taps)
++					break;
++				vec2 at = map.xy + (pixel + vec2(x, y) / taps - 0.5) * map.zw;
++				rgb += texture2D(picture, clamp(at, bounds.xy, bounds.zw)).rgb;
++			}
++		}
++		rgb /= taps * taps;
++	}
++
++	gl_FragColor = vec4(rgb, 1.0);
++}
++)";
++
++/*
++ * The output is one picture of single bytes: the brightness, and below that the
++ * colours, blue and red in turns, for two by two pixels each.
++ */
++constexpr char kConvertShader[] = R"(
++precision highp float;
++
++uniform sampler2D picture;
++uniform vec4 map;
++uniform vec4 bounds;
++uniform float first_line;
++uniform vec4 weights[3];
++
++void main(void)
++{
++	vec2 pixel = gl_FragCoord.xy;
++	vec4 w = weights[0];
++
++	if (pixel.y > first_line) {
++		w = mod(floor(pixel.x), 2.0) > 0.5 ? weights[2] : weights[1];
++		/* Between the four, which blends them */
++		pixel = floor(vec2(pixel.x * 0.5, pixel.y - first_line)) * 2.0 + 1.0;
++	}
++
++	vec2 at = clamp(map.xy + pixel * map.zw, bounds.xy, bounds.zw);
++	gl_FragColor = vec4(dot(texture2D(picture, at).rgb, w.rgb) + w.a);
++}
++)";
++
++/* BT.601: brightness, blue, red */
++constexpr GLfloat kLimited[3][4] = {
++	{ 0.256788f, 0.504129f, 0.097906f, 16.0f / 255 },
++	{ -0.148223f, -0.290993f, 0.439216f, 128.0f / 255 },
++	{ 0.439216f, -0.367788f, -0.071427f, 128.0f / 255 },
++};
++constexpr GLfloat kFull[3][4] = {
++	{ 0.299f, 0.587f, 0.114f, 0.0f },
++	{ -0.168736f, -0.331264f, 0.5f, 128.0f / 255 },
++	{ 0.5f, -0.418688f, -0.081312f, 128.0f / 255 },
++};
++
++std::span<const unsigned char> bytes(const char *text)
++{
++	return { reinterpret_cast<const unsigned char *>(text), strlen(text) };
++}
++
++} /* namespace */
++
++GpuScaler::~GpuScaler()
++{
++	/* Would crash in the destructor of eGL otherwise, without a reason given */
++	if (egl_)
++		LOG(RGBPost, Fatal) << "The GPU is still in use";
++}
++
++int GpuScaler::buildProgram(GLuint &program, const char *shader)
++{
++	const std::vector<std::string> version{ "#version 100\n" };
++	GLuint vertex, fragment;
++
++	if (egl_->compileVertexShader(vertex, bytes(kVertexShader), version))
++		return -ENODEV;
++	int ret = egl_->compileFragmentShader(fragment, bytes(shader), version);
++	if (!ret)
++		ret = egl_->linkProgram(program, fragment, vertex);
++	glDeleteShader(vertex);
++	glDeleteShader(fragment);
++
++	return ret ? -ENODEV : 0;
++}
++
++int GpuScaler::start()
++{
++	const EGLDisplay display = eGL::probeDisplay();
++	if (display == EGL_NO_DISPLAY)
++		return -ENODEV;
++
++	egl_ = std::make_unique<eGL>(display);
++	int ret = egl_->initEGLContext();
++	if (!ret)
++		ret = buildProgram(scale_, kScaleShader);
++	if (!ret)
++		ret = buildProgram(convert_, kConvertShader);
++	if (ret)
++		stop();
++
++	return ret;
++}
++
++void GpuScaler::stop()
++{
++	if (!egl_)
++		return;
++
++	sources_.clear();
++	outputs_.clear();
++	scaled_.reset();
++	for (GLuint *program : { &scale_, &convert_ }) {
++		if (*program)
++			glDeleteProgram(*program);
++		*program = 0;
++	}
++	egl_->resetEGLContext();
++	egl_.reset();
++}
++
++eGLImage *GpuScaler::texture(std::list<Texture> &cache, int fd, bool output,
++			     const Size &size, unsigned int stride)
++{
++	/* Numbers of files are used again. The image keeps this one in use. */
++	struct stat info;
++	if (fstat(fd, &info))
++		return nullptr;
++
++	auto found = std::find_if(cache.begin(), cache.end(), [&](const Texture &t) {
++		return t.buffer == info.st_ino && t.image->width_ == size.width &&
++		       t.image->height_ == size.height && t.image->stride_ == stride;
++	});
++	if (found != cache.end()) {
++		cache.splice(cache.begin(), cache, found);
++		egl_->activateBindTexture(*cache.front().image);
++		return cache.front().image.get();
++	}
++
++	/* The camera changed to pictures of another size. Those buffers are large. */
++	if (!cache.empty() && (cache.front().image->width_ != size.width ||
++			       cache.front().image->height_ != size.height))
++		cache.clear();
++	while (cache.size() >= kMostBuffers)
++		cache.pop_back();
++
++	auto image = std::make_unique<eGLImage>(output ? GL_LUMINANCE : GL_RGBA, size.width,
++						size.height, stride,
++						output ? GL_TEXTURE1 : GL_TEXTURE0, output);
++	if (output ? egl_->createOutputDMABufTexture2D(*image, fd)
++		   : egl_->createInputDMABufTexture2D(*image, fd))
++		return nullptr;
++
++	if (!output) {
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++	}
++
++	cache.push_front({ info.st_ino, std::move(image) });
++	return cache.front().image.get();
++}
++
++int GpuScaler::convert(const Source &source, const Output &output,
++		       const SourceCrop &crop, bool fullRange)
++{
++	if (output.offset % output.stride || crop.place.isNull() || crop.source.isNull())
++		return -EINVAL;
++
++	if (!egl_) {
++		int ret = start();
++		if (ret)
++			return ret;
++	}
++
++	const unsigned int firstLine = output.offset / output.stride;
++	const Size size = output.size;
++	static constexpr GLfloat kCorners[4][2] = { { -1, -1 }, { -1, 1 }, { 1, 1 }, { 1, -1 } };
++	auto draw = [&](GLuint program) {
++		const GLint corner = glGetAttribLocation(program, "corner");
++		glEnableVertexAttribArray(corner);
++		glVertexAttribPointer(corner, 2, GL_FLOAT, GL_FALSE, 0, kCorners);
++		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
++	};
++
++	const Rectangle &from = crop.source, &place = crop.place;
++	const float stepX = static_cast<float>(from.width) / place.width;
++	const float stepY = static_cast<float>(from.height) / place.height;
++	const float width = source.size.width, height = source.size.height;
++	const float step = std::max(stepX, stepY);
++	/* Each one blends two by two pixels, except where a pixel becomes a pixel. */
++	const float taps = step < 1.01f ? 1.0f : std::min(std::ceil(step / 2 + 0.4f), 4.0f);
++
++	auto setPicture = [&](GLuint program, std::array<float, 4> map, std::array<float, 4> bounds) {
++		glUseProgram(program);
++		glUniform1i(glGetUniformLocation(program, "picture"), 0);
++		glUniform4fv(glGetUniformLocation(program, "map"), 1, map.data());
++		glUniform4fv(glGetUniformLocation(program, "bounds"), 1, bounds.data());
++	};
++	const std::array<float, 4> map{ (from.x - place.x * stepX) / width,
++					(from.y - place.y * stepY) / height,
++					stepX / width, stepY / height };
++	const std::array<float, 4> bounds{ 0.5f / width, 0.5f / height,
++					   (source.picture.width - 0.5f) / width,
++					   (source.picture.height - 0.5f) / height };
++
++	/*
++	 * Convert the source at once if that reads each pixel only about once. The
++	 * pictures of videos are large, and an extra copy costs most of the time.
++	 */
++	const bool direct = taps == 1.0f && place == Rectangle{ size };
++	if (!direct) {
++		if (!scaled_ || scaled_->width_ != size.width || scaled_->height_ != size.height) {
++			scaled_ = std::make_unique<eGLImage>(GL_RGBA, size.width, size.height,
++							     size.width * 4, GL_TEXTURE0, 0);
++			egl_->createTexture2D(*scaled_, nullptr, GL_LINEAR);
++		}
++		if (egl_->attachTextureToFBO(*scaled_) ||
++		    !texture(sources_, source.fd, false, source.size, source.stride))
++			return -ENODEV;
++
++		setPicture(scale_, map, bounds);
++		glUniform4f(glGetUniformLocation(scale_, "place"), place.x, place.y,
++			    place.x + static_cast<int>(place.width),
++			    place.y + static_cast<int>(place.height));
++		glUniform1f(glGetUniformLocation(scale_, "taps"), taps);
++		/* So that the GPU does not load the last picture first */
++		glClear(GL_COLOR_BUFFER_BIT);
++		glViewport(0, 0, size.width, size.height);
++		draw(scale_);
++	}
++
++	eGLImage *to = texture(outputs_, output.fd, true,
++			       { output.stride, firstLine + size.height / 2 }, output.stride);
++	if (!to || egl_->attachTextureToFBO(*to))
++		return -ENODEV;
++
++	if (direct) {
++		if (!texture(sources_, source.fd, false, source.size, source.stride))
++			return -ENODEV;
++		setPicture(convert_, map, bounds);
++	} else {
++		egl_->activateBindTexture(*scaled_);
++		setPicture(convert_, { 0, 0, 1.0f / size.width, 1.0f / size.height },
++			   { 0, 0, 1, 1 });
++	}
++	glUniform1f(glGetUniformLocation(convert_, "first_line"), firstLine);
++	glUniform4fv(glGetUniformLocation(convert_, "weights"), 3,
++		     fullRange ? kFull[0] : kLimited[0]);
++	glClear(GL_COLOR_BUFFER_BIT);
++	glViewport(0, 0, size.width, firstLine + size.height / 2);
++	draw(convert_);
++
++	const GLenum error = glGetError();
++	egl_->syncOutput();
++	if (error != GL_NO_ERROR) {
++		LOG(RGBPost, Error) << "Drawing failed: " << error;
++		return -ENODEV;
++	}
++
++	return 0;
++}
+diff --git a/src/android/yuv/gpu_scaler.h b/src/android/yuv/gpu_scaler.h
+new file mode 100644
+index 0000000..5551c93
+--- /dev/null
++++ b/src/android/yuv/gpu_scaler.h
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Crop, scale and convert an RGB picture to NV12 on the GPU
++ */
++
++#pragma once
++
++#include <list>
++#include <memory>
++#include <sys/types.h>
++
++#include <libcamera/geometry.h>
++
++#include "libcamera/internal/egl.h"
++
++#include "post_processor_rgb.h"
++
++/* All calls have to come from one thread, including the last stop(). */
++class GpuScaler
++{
++public:
++	struct Source {
++		int fd;
++		/* Of the buffer. The picture may fill less of it. */
++		libcamera::Size size;
++		unsigned int stride;
++		libcamera::Size picture;
++	};
++
++	struct Output {
++		int fd;
++		libcamera::Size size;
++		unsigned int stride;
++		/* Of the colours, which have to follow the brightness */
++		unsigned int offset;
++	};
++
++	~GpuScaler();
++
++	int convert(const Source &source, const Output &output,
++		    const SourceCrop &crop, bool fullRange);
++	void stop();
++
++private:
++	struct Texture {
++		ino_t buffer;
++		std::unique_ptr<libcamera::eGLImage> image;
++	};
++
++	int start();
++	int buildProgram(GLuint &program, const char *shader);
++	libcamera::eGLImage *texture(std::list<Texture> &cache, int fd, bool output,
++				     const libcamera::Size &size, unsigned int stride);
++
++	std::unique_ptr<libcamera::eGL> egl_;
++	GLuint scale_ = 0;
++	GLuint convert_ = 0;
++	std::unique_ptr<libcamera::eGLImage> scaled_;
++	std::list<Texture> sources_;
++	std::list<Texture> outputs_;
++};
+diff --git a/src/android/yuv/post_processor_rgb.cpp b/src/android/yuv/post_processor_rgb.cpp
+index 397cdf9..29519b2 100644
+--- a/src/android/yuv/post_processor_rgb.cpp
++++ b/src/android/yuv/post_processor_rgb.cpp
+@@ -16,6 +16,8 @@
+ #include "libcamera/internal/dma_buf_allocator.h"
+ #include "libcamera/internal/mapped_framebuffer.h"
+ 
++#include "gpu_scaler.h"
++
+ using namespace libcamera;
+ 
+ LOG_DEFINE_CATEGORY(RGBPost)
+@@ -103,6 +105,14 @@ int scaleSource(const uint8_t *source, int stride, const SourceCrop &crop,
+ 				 libyuv::kFilterBox);
+ }
+ 
++PostProcessorRgb::PostProcessorRgb(bool fullRange, const Size &full)
++	: gpu_(std::make_unique<GpuScaler>()), fullRange_(fullRange), full_(full),
++	  sourceStride_(0)
++{
++}
++
++PostProcessorRgb::~PostProcessorRgb() = default;
++
+ int PostProcessorRgb::configure(const StreamConfiguration &inCfg,
+ 				const StreamConfiguration &outCfg)
+ {
+@@ -116,15 +126,50 @@ int PostProcessorRgb::configure(const StreamConfiguration &inCfg,
+ 	sourceSize_ = inCfg.size;
+ 	sourceStride_ = inCfg.stride;
+ 	size_ = outCfg.size;
+-	scaled_.resize(size_.width * size_.height * 4);
+-	if (fullRange_)
+-		chroma_.resize((size_.width + 1) / 2 * ((size_.height + 1) / 2) * 2);
+ 
+ 	return 0;
+ }
+ 
++void PostProcessorRgb::finish()
++{
++	if (gpu_)
++		gpu_->stop();
++}
++
++bool PostProcessorRgb::convertOnGpu(Camera3RequestDescriptor::StreamBuffer *streamBuffer,
++				    const SourceCrop &crop)
++{
++	const CameraBuffer *destination = streamBuffer->dstBuffer.get();
++	const GpuScaler::Source source{ streamBuffer->srcBuffer->planes()[0].fd.get(),
++					sourceSize_, sourceStride_,
++					streamBuffer->request->sourceSize_ };
++	const GpuScaler::Output output{ (*streamBuffer->camera3Buffer)->data[0], size_,
++					destination->stride(0), destination->offset(1) };
++
++	if (!gpu_ || destination->stride(1) != destination->stride(0))
++		return false;
++	if (!gpu_->convert(source, output, crop, fullRange_))
++		return true;
++
++	LOG(RGBPost, Warning) << "The GPU cannot convert pictures, using the processor";
++	gpu_->stop();
++	gpu_.reset();
++	return false;
++}
++
+ void PostProcessorRgb::process(Camera3RequestDescriptor::StreamBuffer *streamBuffer)
+ {
++	const SourceCrop crop = sourceCrop(streamBuffer->request->settings_, full_,
++					   streamBuffer->request->sourceSize_, size_);
++	if (convertOnGpu(streamBuffer, crop)) {
++		processComplete.emit(streamBuffer, PostProcessor::Status::Success);
++		return;
++	}
++
++	scaled_.resize(size_.width * size_.height * 4);
++	if (fullRange_)
++		chroma_.resize((size_.width + 1) / 2 * ((size_.height + 1) / 2) * 2);
++
+ 	CameraBuffer *destination = streamBuffer->dstBuffer.get();
+ 	/* The GPU may have written it behind the CPU's cache. */
+ 	const DmaSyncer sync(streamBuffer->srcBuffer->planes()[0].fd,
+@@ -140,8 +185,6 @@ void PostProcessorRgb::process(Camera3RequestDescriptor::StreamBuffer *streamBuf
+ 		return;
+ 	}
+ 
+-	const SourceCrop crop = sourceCrop(streamBuffer->request->settings_,
+-					   full_, sourceSize_, size_);
+ 	const uint8_t *rgb = source.planes()[0].data() +
+ 			     crop.source.y * sourceStride_ + crop.source.x * 4;
+ 	int stride = sourceStride_;
+diff --git a/src/android/yuv/post_processor_rgb.h b/src/android/yuv/post_processor_rgb.h
+index 61ac26d..84303d9 100644
+--- a/src/android/yuv/post_processor_rgb.h
++++ b/src/android/yuv/post_processor_rgb.h
+@@ -5,6 +5,7 @@
+ 
+ #pragma once
+ 
++#include <memory>
+ #include <vector>
+ 
+ #include <libcamera/geometry.h>
+@@ -36,19 +37,24 @@ SourceCrop sourceCrop(const CameraMetadata &settings,
+ int scaleSource(const uint8_t *source, int stride, const SourceCrop &crop,
+ 		uint8_t *output, const libcamera::Size &size);
+ 
++class GpuScaler;
++
+ class PostProcessorRgb : public PostProcessor
+ {
+ public:
+-	PostProcessorRgb(bool fullRange, const libcamera::Size &full)
+-		: fullRange_(fullRange), full_(full), sourceStride_(0)
+-	{
+-	}
++	PostProcessorRgb(bool fullRange, const libcamera::Size &full);
++	~PostProcessorRgb();
+ 
+ 	int configure(const libcamera::StreamConfiguration &inCfg,
+ 		      const libcamera::StreamConfiguration &outCfg) override;
+ 	void process(Camera3RequestDescriptor::StreamBuffer *streamBuffer) override;
++	void finish() override;
+ 
+ private:
++	bool convertOnGpu(Camera3RequestDescriptor::StreamBuffer *streamBuffer,
++			  const SourceCrop &crop);
++
++	std::unique_ptr<GpuScaler> gpu_;
+ 	bool fullRange_;
+ 	libcamera::Size full_;
+ 	libcamera::Size sourceSize_;
+diff --git a/src/libcamera/control_ids_draft.yaml b/src/libcamera/control_ids_draft.yaml
+index a5b228c..a6be7fb 100644
+--- a/src/libcamera/control_ids_draft.yaml
++++ b/src/libcamera/control_ids_draft.yaml
+@@ -304,6 +304,17 @@ controls:
+         In metadata, where the lens was during the frame. It is not reported for
+         frames during which the lens moved.
+ 
++  - HalfSizeOutput:
++      type: bool
++      direction: inout
++      description: |
++        In a request, ask for a picture of half the width and height, which
++        takes less power. It is stored in the top left part of the buffer, with
++        the stride of a full one.
++
++        In metadata, whether the picture is one of these. Not all pipelines can
++        do it.
++
+   - FocusStack:
+       type: int32_t
+       direction: out
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index df25487..698c65a 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1151,16 +1151,21 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 			return;
+ 		}
+ 
+-		if (converter_)
++		if (converter_) {
+ 			converter_->queueBuffers(buffer, conversionQueue_.front().outputs);
+-		else
++		} else {
++			const bool halfSize = swIsp_->supportsHalfSize() &&
++				request->controls().get(controls::draft::HalfSizeOutput).value_or(false);
++			request->_d()->metadata().set(controls::draft::HalfSizeOutput, halfSize);
++
+ 			/*
+ 			 * request->sequence() cannot be retrieved from `buffer' inside
+ 			 * queueBuffers because unique_ptr's make buffer->request() invalid
+ 			 * already here.
+ 			 */
+ 			swIsp_->queueBuffers(request->sequence(), buffer,
+-					     conversionQueue_.front().outputs);
++					     conversionQueue_.front().outputs, halfSize);
++		}
+ 
+ 		conversionQueue_.pop();
+ 		return;
+diff --git a/src/libcamera/software_isp/debayer.h b/src/libcamera/software_isp/debayer.h
+index 6cb66e8..5f4c7dc 100644
+--- a/src/libcamera/software_isp/debayer.h
++++ b/src/libcamera/software_isp/debayer.h
+@@ -51,6 +51,7 @@ public:
+ 	virtual uint32_t preferredInputStride([[maybe_unused]] const PixelFormat &inputFormat, [[maybe_unused]] const Size &size) { return 0; }
+ 
+ 	virtual void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) = 0;
++	virtual bool supportsHalfSize() const { return false; }
+ 	virtual int start() { return 0; }
+ 	virtual void stop() {}
+ 
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index ec90512..770c8fb 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -442,6 +442,15 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	textureCoordinates_ = softwareIspTextureCoordinates({ width_, height_ }, window_,
+ 							    quadBayer_);
+ 
++	/*
++	 * Each output pixel would be at the border of two in the input, where
++	 * rounding decides. Take the first of them.
++	 */
++	if (params.halfSize) {
++		for (unsigned int i = 0; i < textureCoordinates_.size(); i++)
++			textureCoordinates_[i] -= 0.5f / (i % 2 ? height_ : width_);
++	}
++
+ 	/* vertexIn - bayer_8.vert */
+ 	glEnableVertexAttribArray(attributeVertex_);
+ 	glVertexAttribPointer(attributeVertex_, 2, GL_FLOAT, GL_TRUE,
+@@ -621,8 +630,16 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 	egl_.attachTextureToFBO(*eglImageOut);
+ 	setShaderVariableValues(*eglImageIn, params);
+ 
+-	const Rectangle viewport = softwareIspViewport({ width_, height_ }, outputSize_,
+-						       quadBayer_);
++	Rectangle viewport = softwareIspViewport({ width_, height_ }, outputSize_,
++						 quadBayer_);
++	if (params.halfSize) {
++		viewport.width /= 2;
++		viewport.height /= 2;
++		glScissor(0, 0, viewport.width, viewport.height);
++		glEnable(GL_SCISSOR_TEST);
++	} else {
++		glDisable(GL_SCISSOR_TEST);
++	}
+ 	glViewport(viewport.x, viewport.y, viewport.width, viewport.height);
+ 	glClear(GL_COLOR_BUFFER_BIT);
+ 	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index e8c02b8..2b000d7 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -58,6 +58,7 @@ public:
+ 	uint32_t preferredInputStride(const PixelFormat &inputFormat, const Size &size) override;
+ 
+ 	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) override;
++	bool supportsHalfSize() const override { return !quadBayer_; }
+ 	int start() override;
+ 	void stop() override;
+ 
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index 5958b93..6920c61 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -328,6 +328,12 @@ int SoftwareIsp::configure(const StreamConfiguration &inputCfg,
+ 	if (ret < 0)
+ 		return ret;
+ 
++	if (debayer_->supportsHalfSize()) {
++		ControlInfoMap::Map map(ipaControls->begin(), ipaControls->end());
++		map[&controls::draft::HalfSizeOutput] = ControlInfo(false, true, false);
++		*ipaControls = ControlInfoMap(std::move(map), controls::controls);
++	}
++
+ 	LOG(SoftwareIsp, Info)
+ 		<< "Input " << inputCfg.size
+ 		<< "-" << BayerFormat::fromPixelFormat(inputCfg.pixelFormat)
+@@ -370,16 +376,26 @@ void SoftwareIsp::queueRequest(const uint32_t frame, const ControlList &controls
+ 	ipa_->queueRequest(frame, controls);
+ }
+ 
++/**
++ * \brief Whether pictures of half the width and height can be made
++ */
++bool SoftwareIsp::supportsHalfSize() const
++{
++	return debayer_->supportsHalfSize();
++}
++
+ /**
+  * \brief Queue buffers to Software ISP
+  * \param[in] frame The frame number
+  * \param[in] input The input framebuffer
+  * \param[in] outputs The container holding the output stream pointers and
+  * their respective frame buffer outputs
++ * \param[in] halfSize Make a picture of half the width and height
+  * \return 0 on success, a negative errno on failure
+  */
+ int SoftwareIsp::queueBuffers(uint32_t frame, FrameBuffer *input,
+-			      const std::map<const Stream *, FrameBuffer *> &outputs)
++			      const std::map<const Stream *, FrameBuffer *> &outputs,
++			      bool halfSize)
+ {
+ 	/*
+ 	 * Validate the outputs as a sanity check: at least one output is
+@@ -401,7 +417,7 @@ int SoftwareIsp::queueBuffers(uint32_t frame, FrameBuffer *input,
+ 
+ 	for (const auto &[stream, buffer] : outputs) {
+ 		queuedOutputBuffers_.push_back(buffer);
+-		process(frame, input, buffer);
++		process(frame, input, buffer, halfSize);
+ 	}
+ 
+ 	return 0;
+@@ -464,10 +480,13 @@ void SoftwareIsp::stop()
+  * \param[in] frame The frame number
+  * \param[in] input The input framebuffer
+  * \param[out] output The framebuffer to write the processed frame to
++ * \param[in] halfSize Make a picture of half the width and height
+  */
+-void SoftwareIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output)
++void SoftwareIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output,
++			  bool halfSize)
+ {
+ 	ipa_->computeParams(frame);
++	debayerParams_.halfSize = halfSize;
+ 	debayer_->invokeMethod(&Debayer::process,
+ 			       ConnectionTypeQueued, frame, input, output, debayerParams_);
+ }

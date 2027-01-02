@@ -1,0 +1,878 @@
+radio-hal: expose LTE IMS bearer checks when declared by the device
+
+Only the opt-in userdebug manifest declares IRadioIms. Reuse an existing
+IMS data call and query the modem for packet and dormancy state. Track the
+framework's voice registration per bearer and notify it of disconnects.
+This is experimental. WDS status alone cannot provide access-class barring
+or request dedicated RF resources. Leave unsupported services to Android.
+
+diff --git a/crates/qmi/src/wds.rs b/crates/qmi/src/wds.rs
+--- a/crates/qmi/src/wds.rs
++++ b/crates/qmi/src/wds.rs
+@@ -22,7 +22,8 @@
+ pub mod msg {
+     pub const START_NETWORK: u16 = 0x0020;
+     pub const STOP_NETWORK: u16 = 0x0021;
+-    /// Indication.
++    pub const GET_DORMANCY_STATUS: u16 = 0x0030;
++    /// Request and indication.
+     pub const PACKET_SERVICE_STATUS: u16 = 0x0022;
+     pub const GET_PROFILE_LIST: u16 = 0x002a;
+     pub const GET_PROFILE_SETTINGS: u16 = 0x002b;
+@@ -512,6 +513,20 @@
+             timeout,
+         )?;
+         Ok(CurrentSettings::parse(&m)?)
++    }
++
++    /// Read the existing bearer without forcing a dormant channel awake.
++    pub fn traffic_active(&mut self, timeout: Duration) -> Result<bool, Error> {
++        let start = std::time::Instant::now();
++        let packet = self.client.call(msg::PACKET_SERVICE_STATUS, &[], timeout)?;
++        if packet.require::<u8>(0x01)? != 2 {
++            return Ok(false);
++        }
++        let Some(left) = timeout.checked_sub(start.elapsed()) else {
++            return Ok(false);
++        };
++        let channel = self.client.call(msg::GET_DORMANCY_STATUS, &[], left)?;
++        Ok(channel.require::<u8>(0x01)? == 2)
+     }
+ }
+ 
+@@ -722,6 +737,24 @@
+             &[0x2e, 1, 0, 1],
+         );
+         assert!(CurrentSettings::parse(&m).is_err());
++    }
++
++    #[test]
++    fn traffic_requires_both_connected_and_active() {
++        for (packet, channel, expected) in [(2, 2, true), (2, 1, false), (1, 2, false), (2, 0, false)] {
++            let mock = Mock::default();
++            mock.respond_with(move |_, req| {
++                let h = Header::decode(req).unwrap();
++                let state = match h.msg_id {
++                    msg::PACKET_SERVICE_STATUS => packet,
++                    msg::GET_DORMANCY_STATUS if packet == 2 => channel,
++                    _ => panic!("unexpected request"),
++                };
++                vec![(SERVER, response(h.txn_id, h.msg_id, &[1, 1, 0, state]))]
++            });
++            let mut wds = Wds::new(Client::new(&mock, SERVER));
++            assert_eq!(wds.traffic_active(T).unwrap(), expected);
++        }
+     }
+ 
+     #[test]
+diff --git a/crates/ril-core/src/data.rs b/crates/ril-core/src/data.rs
+--- a/crates/ril-core/src/data.rs
++++ b/crates/ril-core/src/data.rs
+@@ -354,8 +354,25 @@
+                 r.mtu_v4 = m;
+             }
+         }
+-        r.pcscf.extend(s.pcscf_v4.iter().map(|a| a.to_string()));
+-        r.pcscf.extend(s.pcscf_v6.iter().map(|a| a.to_string()));
++    }
++    // Either WDS client can report both lists. Preserve network order
++    // but drop duplicates and servers without a connected family.
++    for &(_, s) in legs {
++        let servers = s.pcscf_v4.iter().copied().map(IpAddr::V4)
++            .chain(s.pcscf_v6.iter().copied().map(IpAddr::V6));
++        for server in servers {
++            let usable = match server {
++                IpAddr::V4(a) => v4 && !a.is_broadcast() && !a.is_link_local(),
++                IpAddr::V6(a) => v6 && !a.is_unicast_link_local() && a.to_ipv4_mapped().is_none(),
++            };
++            if !usable || server.is_unspecified() || server.is_loopback() || server.is_multicast() {
++                continue;
++            }
++            let address = server.to_string();
++            if !r.pcscf.contains(&address) {
++                r.pcscf.push(address);
++            }
++        }
+     }
+     r.protocol = match (v4, v6) {
+         (true, true) => protocol::IPV4V6,
+@@ -454,6 +471,30 @@
+         );
+         let dbg = format!("{:?}", profile(protocol::IP, 0, "secretuser"));
+         assert!(!dbg.contains("secretuser"), "{dbg}");
++    }
++
++    #[test]
++    fn pcscf_tracks_the_connected_families() {
++        let settings = CurrentSettings {
++            ipv4_address: Some(Ipv4Addr::new(192, 0, 2, 10)),
++            ipv6_address: Some(Ipv6Prefixed {
++                addr: "2001:db8::10".parse().unwrap(),
++                prefix_len: 64,
++            }),
++            pcscf_v4: ["0.0.0.0", "127.0.0.1", "192.0.2.2", "192.0.2.1", "224.0.0.1"]
++                .map(|a| a.parse().unwrap()).to_vec(),
++            pcscf_v6: ["::", "::1", "fe80::1", "::ffff:192.0.2.1", "2001:db8::1"]
++                .map(|a| a.parse().unwrap()).to_vec(),
++            ..Default::default()
++        };
++        let servers = |legs: &[(u8, &CurrentSettings)]| {
++            call_result(1, "rmnet_data0", legs, &DataProfile::default()).pcscf
++        };
++        let a = (ip_family::IPV4, &settings);
++        let b = (ip_family::IPV6, &settings);
++        assert_eq!(servers(&[a, b]), ["192.0.2.2", "192.0.2.1", "2001:db8::1"]);
++        assert_eq!(servers(&[a]), ["192.0.2.2", "192.0.2.1"]);
++        assert_eq!(servers(&[b]), ["2001:db8::1"]);
+     }
+ 
+     #[test]
+diff --git a/daemons/radio-hal/Android.bp b/daemons/radio-hal/Android.bp
+--- a/daemons/radio-hal/Android.bp
++++ b/daemons/radio-hal/Android.bp
+@@ -28,6 +28,7 @@
+         "android.hardware.radio-V5-rust",
+         "android.hardware.radio.config-V5-rust",
+         "android.hardware.radio.data-V5-rust",
++        "android.hardware.radio.ims-V4-rust",
+         "android.hardware.radio.messaging-V5-rust",
+         "android.hardware.radio.modem-V5-rust",
+         "android.hardware.radio.network-V5-rust",
+diff --git a/daemons/radio-hal/gen/typecheck-android.sh b/daemons/radio-hal/gen/typecheck-android.sh
+--- a/daemons/radio-hal/gen/typecheck-android.sh
++++ b/daemons/radio-hal/gen/typecheck-android.sh
+@@ -39,15 +39,17 @@
+ SYS="--sysroot $T/sysroot -Zcrate-attr=feature(rustc_private) --edition 2021 --target aarch64-linux-android -C panic=abort -L dependency=$T/lk -L dependency=$T/out"
+ AIDLX="--extern binder=$T/lk/libbinder_rs.rlib --extern zerocopy=$T/lk/libzerocopy.rlib --extern async_trait=$T/lk/libasync_trait.so --extern static_assertions=$T/lk/libstatic_assertions.rlib --cfg android_vndk --cfg android_vendor --cfg feature=\"std\" --cap-lints allow"
+ 
+-incs=""; for p in "" .config .data .messaging .modem .network .sim .voice; do incs="$incs -I $A/android.hardware.radio$p/5"; done
+-declare -A IMPORTS=([config]="" [modem]="" [network]="" [data]="" [voice]="" [sim]="config" [messaging]="network")
++incs="-I $A/android.hardware.radio.ims/4"; for p in "" .config .data .messaging .modem .network .sim .voice; do incs="$incs -I $A/android.hardware.radio$p/5"; done
++declare -A IMPORTS=([ims]="" [config]="" [modem]="" [network]="" [data]="" [voice]="" [sim]="config" [messaging]="network")
+ ext=""
+-for p in "" config modem network data voice sim messaging; do
++for p in "" config modem network data voice sim messaging ims; do
++  version=5
++  if [ "$p" = ims ]; then version=4; fi
+   n=android_hardware_radio${p:+_$p}
+   if [ ! -f $T/out/lib$n.rlib ]; then
+-    d=$A/android.hardware.radio${p:+.$p}/5/android/hardware/radio${p:+/$p}
++    d=$A/android.hardware.radio${p:+.$p}/$version/android/hardware/radio${p:+/$p}
+     rm -rf $T/gen/$n && mkdir -p $T/gen/$n
+-    $AIDL --lang=rust --structured --stability=vintf --version=5 $incs -o $T/gen/$n $d/*.aidl >/dev/null
++    $AIDL --lang=rust --structured --stability=vintf --version=$version $incs -o $T/gen/$n $d/*.aidl >/dev/null
+     imps=""; deps=""
+     if [ -n "$p" ]; then
+       for i in "" ${IMPORTS[$p]}; do in=android_hardware_radio${i:+_$i}; imps="$imps -I $in"; deps="$deps --extern $in=$T/out/lib$in.rlib"; done
+diff --git a/daemons/radio-hal/radio-hal-open.xml b/daemons/radio-hal/radio-hal-open.xml
+--- a/daemons/radio-hal/radio-hal-open.xml
++++ b/daemons/radio-hal/radio-hal-open.xml
+@@ -1,5 +1,5 @@
+ <!-- Radio AIDL services of radio-hal-open (Android 17 asks for 3-5).
+-     IRadioIms and ISap are optional and not served. -->
++     The device declares optional IRadioIms separately. ISap is absent. -->
+ <manifest version="1.0" type="device">
+     <hal format="aidl">
+         <name>android.hardware.radio.config</name>
+diff --git a/daemons/radio-hal/src/hal/ims.rs b/daemons/radio-hal/src/hal/ims.rs
+new file mode 100644
+--- /dev/null
++++ b/daemons/radio-hal/src/hal/ims.rs
+@@ -0,0 +1,134 @@
++// SPDX-License-Identifier: Apache-2.0
++use super::*;
++use a::ConnectionFailureInfo::{
++    ConnectionFailureInfo, ConnectionFailureReason::ConnectionFailureReason as Reason,
++};
++pub(super) use a::IRadioImsIndication::IRadioImsIndication as Indication;
++use a::IRadioImsResponse::IRadioImsResponse as Response;
++use a::ImsTrafficType::ImsTrafficType as Traffic;
++use android_hardware_radio_ims::aidl::android::hardware::radio::ims as a;
++use base::AccessNetwork::AccessNetwork;
++use error::REQUEST_NOT_SUPPORTED as UNSUPPORTED;
++
++service!(RadioIms, dyn Response);
++
++pub(super) fn register_if_declared(slot: &Arc<Slot>, ind: &Arc<Indications>) -> bool {
++    let name = "android.hardware.radio.ims.IRadioIms/slot1";
++    match binder::is_declared(name) {
++        Ok(false) => true,
++        Err(e) => {
++            error!("checking {name}: {e:?}");
++            false
++        }
++        Ok(true) => register(
++            name.into(),
++            a::IRadioIms::BnRadioIms::new_binder(
++                RadioIms::new(slot, ind),
++                BinderFeatures::default(),
++            )
++            .as_binder(),
++        ),
++    }
++}
++
++pub(super) fn lost(reason: ImsLoss) -> ConnectionFailureInfo {
++    ConnectionFailureInfo {
++        failureReason: match reason {
++            ImsLoss::Disconnected => Reason::REASON_PDN_NOT_AVAILABLE,
++            ImsLoss::Ineligible => Reason::REASON_UNSPECIFIED,
++        },
++        causeCode: 0,
++        waitTimeMillis: -1,
++    }
++}
++
++impl binder::Interface for RadioIms {}
++impl a::IRadioIms::IRadioIms for RadioIms {
++    fn setResponseFunctions(
++        &self,
++        resp: &Strong<dyn Response>,
++        ind: &Strong<dyn Indication>,
++    ) -> binder::Result<()> {
++        self.slot.with(|r| r.reset_ims());
++        set(&self.resp, resp.clone());
++        set(&self.ind.ims, ind.clone());
++        Ok(())
++    }
++
++    fn updateImsRegistrationInfo(
++        &self,
++        serial: i32,
++        reg: &a::ImsRegistration::ImsRegistration,
++    ) -> binder::Result<()> {
++        let voice = reg.regState == a::ImsRegistrationState::ImsRegistrationState::REGISTERED
++            && reg.accessNetworkType == AccessNetwork::EUTRAN
++            && reg.capabilities & a::ImsRegistration::IMS_MMTEL_CAPABILITY_VOICE != 0;
++        let e = if self.slot.with(|r| r.ims_registration(voice)) {
++            error::NONE
++        } else {
++            error::INVALID_STATE
++        };
++        self.respond(|r| r.updateImsRegistrationInfoResponse(&info(serial, e)))
++    }
++
++    fn startImsTraffic(
++        &self,
++        serial: i32,
++        token: i32,
++        kind: Traffic,
++        network: AccessNetwork,
++        direction: a::ImsCall::Direction::Direction,
++    ) -> binder::Result<()> {
++        use a::ImsCall::Direction::Direction;
++        if network != AccessNetwork::EUTRAN
++            || !matches!(kind, Traffic::REGISTRATION | Traffic::VOICE)
++            || !matches!(direction, Direction::INCOMING | Direction::OUTGOING)
++        {
++            return self.respond(|r| r.startImsTrafficResponse(&info(serial, UNSUPPORTED), None));
++        }
++        let active = self
++            .slot
++            .with(|r| r.start_ims(token, kind == Traffic::VOICE));
++        let failure = (!active).then(|| lost(ImsLoss::Ineligible));
++        self.respond(|r| r.startImsTrafficResponse(&info(serial, error::NONE), failure.as_ref()))
++    }
++
++    fn stopImsTraffic(&self, serial: i32, token: i32) -> binder::Result<()> {
++        self.slot.with(|r| r.stop_ims(token));
++        self.respond(|r| r.stopImsTrafficResponse(&info(serial, error::NONE)))
++    }
++
++    fn setSrvccCallInfo(&self, serial: i32, _: &[a::SrvccCall::SrvccCall]) -> binder::Result<()> {
++        self.respond(|r| r.setSrvccCallInfoResponse(&info(serial, UNSUPPORTED)))
++    }
++
++    fn triggerEpsFallback(
++        &self,
++        serial: i32,
++        _: a::EpsFallbackReason::EpsFallbackReason,
++    ) -> binder::Result<()> {
++        self.respond(|r| r.triggerEpsFallbackResponse(&info(serial, UNSUPPORTED)))
++    }
++
++    fn sendAnbrQuery(
++        &self,
++        serial: i32,
++        _: a::ImsStreamType::ImsStreamType,
++        _: a::ImsStreamDirection::ImsStreamDirection,
++        _: i32,
++    ) -> binder::Result<()> {
++        self.respond(|r| r.sendAnbrQueryResponse(&info(serial, UNSUPPORTED)))
++    }
++
++    fn updateImsCallStatus(&self, serial: i32, _: &[a::ImsCall::ImsCall]) -> binder::Result<()> {
++        self.respond(|r| r.updateImsCallStatusResponse(&info(serial, UNSUPPORTED)))
++    }
++
++    fn updateAllowedServices(
++        &self,
++        serial: i32,
++        _: &[a::ImsService::ImsService],
++    ) -> binder::Result<()> {
++        self.respond(|r| r.updateAllowedServicesResponse(&info(serial, UNSUPPORTED)))
++    }
++}
+diff --git a/daemons/radio-hal/src/hal/mod.rs b/daemons/radio-hal/src/hal/mod.rs
+--- a/daemons/radio-hal/src/hal/mod.rs
++++ b/daemons/radio-hal/src/hal/mod.rs
+@@ -11,7 +11,7 @@
+ //! released; indications come from [`Indications`], the radio's
+ //! [`Callbacks`].
+ 
+-use crate::radio::{error, Callbacks, Radio, SlotStatus};
++use crate::radio::{error, Callbacks, ImsLoss, Radio, SlotStatus};
+ use crate::service::Shared;
+ use binder::{BinderFeatures, Strong};
+ use ril_core::aidl::{RadioState, RegStateResult, SignalStrength};
+@@ -63,6 +63,7 @@
+ /// The indication callbacks Android registered (`setResponseFunctions`).
+ #[derive(Default)]
+ pub struct Indications {
++    ims: Mutex<Option<Strong<dyn ims::Indication>>>,
+     config: Mutex<Option<Strong<dyn cfg::IRadioConfigIndication::IRadioConfigIndication>>>,
+     modem: Mutex<Option<Strong<dyn mdm::IRadioModemIndication::IRadioModemIndication>>>,
+     sim: Mutex<Option<Strong<dyn sim::IRadioSimIndication::IRadioSimIndication>>>,
+@@ -75,6 +76,12 @@
+ const UNSOLICITED: RadioIndicationType = RadioIndicationType::UNSOLICITED;
+ 
+ impl Callbacks for Indications {
++    fn ims_lost(&self, token: i32, reason: ImsLoss) {
++        if let Some(i) = get(&self.ims) {
++            check("onConnectionSetupFailure", i.onConnectionSetupFailure(UNSOLICITED, token, &ims::lost(reason)));
++        }
++    }
++
+     fn radio_state_changed(&self, state: RadioState) {
+         if let Some(i) = get(&self.modem) {
+             check(
+@@ -205,6 +212,8 @@
+         }
+     };
+ }
++
++mod ims;
+ 
+ service!(
+     /// `IRadioConfig/default`.
+@@ -356,6 +365,7 @@
+         s1(<voice::IRadioVoice::BpRadioVoice as voice::IRadioVoice::IRadioVoice>::get_descriptor()),
+         voice::IRadioVoice::BnRadioVoice::new_binder(RadioVoice::new(&slot, &ind), f()).as_binder(),
+     );
++    ok &= ims::register_if_declared(&slot, &ind);
+     if !ok {
+         return ExitCode::FAILURE;
+     }
+diff --git a/daemons/radio-hal/src/radio/ims.rs b/daemons/radio-hal/src/radio/ims.rs
+new file mode 100644
+--- /dev/null
++++ b/daemons/radio-hal/src/radio/ims.rs
+@@ -0,0 +1,120 @@
++// SPDX-License-Identifier: Apache-2.0
++use super::*;
++use std::collections::BTreeMap;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ImsLoss {
++    Disconnected,
++    Ineligible,
++}
++
++struct Traffic {
++    cid: i32,
++    voice: bool,
++}
++
++#[derive(Default)]
++pub(super) struct Sessions {
++    voice_cid: Option<i32>,
++    tokens: BTreeMap<i32, Traffic>,
++}
++
++impl Sessions {
++    pub(super) fn disconnect(&mut self, cid: i32, cb: &impl Callbacks) {
++        if self.voice_cid == Some(cid) {
++            self.voice_cid = None;
++        }
++        self.tokens.retain(|&token, owner| {
++            if owner.cid != cid {
++                return true;
++            }
++            cb.ims_lost(token, ImsLoss::Disconnected);
++            false
++        });
++    }
++}
++
++impl<T: Transport, C: Callbacks> Radio<T, C> {
++    pub fn reset_ims(&mut self) {
++        self.ims = Sessions::default();
++    }
++
++    // A fallback can leave the WDS call connected. Returning to LTE
++    // must not resurrect the previous registration or traffic tokens.
++    pub(super) fn revalidate_ims(&mut self) {
++        if self.ims.voice_cid.is_none() && self.ims.tokens.is_empty() {
++            return;
++        }
++        let cid = self.ims_cid();
++        if self.ims.voice_cid != cid {
++            self.ims.voice_cid = None;
++        }
++        let voice = self.ims.voice_cid;
++        self.ims.tokens.retain(|&token, traffic| {
++            if Some(traffic.cid) == cid && (!traffic.voice || voice == cid) {
++                return true;
++            }
++            self.cb.ims_lost(token, ImsLoss::Ineligible);
++            false
++        });
++    }
++
++    fn ims_cid(&self) -> Option<i32> {
++        let reg = self.state.data_registration();
++        if self.data.calls_sim != self.sim_id()
++            || self.data_gate().is_err()
++            || !reg.reg_state.is_registered()
++            || reg.rat != ril_core::aidl::RadioTechnology::Lte
++            || self.lte_info().and_then(|i| i.ims_voice) != Some(true)
++        {
++            return None;
++        }
++        let mut calls = self
++            .data
++            .calls
++            .iter()
++            .filter(|c| c.profile.ims && !c.result.pcscf.is_empty());
++        let cid = calls.next()?.cid();
++        calls.next().is_none().then_some(cid)
++    }
++
++    pub fn ims_registration(&mut self, voice: bool) -> bool {
++        self.ims.voice_cid = if voice { self.ims_cid() } else { None };
++        self.revalidate_ims();
++        !voice || self.ims.voice_cid.is_some()
++    }
++
++    pub fn stop_ims(&mut self, token: i32) {
++        self.ims.tokens.remove(&token);
++    }
++
++    // Only reuse an active IMS PDN. WDS cannot request RF priority or
++    // initiate an EPS fallback. Never start a data call on this path.
++    pub fn start_ims(&mut self, token: i32, voice: bool) -> bool {
++        // Android also calls start to modify a live session. Replace it only
++        // after the new request succeeds.
++        self.revalidate_ims();
++        let Some(cid) = self.ims_cid() else {
++            return false;
++        };
++        if (voice && self.ims.voice_cid != Some(cid))
++            || (self.ims.tokens.len() >= 16 && !self.ims.tokens.contains_key(&token))
++        {
++            return false;
++        }
++        let start = Instant::now();
++        let call = self.data.calls.iter_mut().find(|c| c.cid() == cid).unwrap();
++        let active = !call.legs.is_empty()
++            && call.legs.iter_mut().all(|leg| {
++                TIMEOUT
++                    .checked_sub(start.elapsed())
++                    .is_some_and(|left| leg.wds.traffic_active(left).unwrap_or(false))
++            });
++        self.process_data();
++        if !active || self.ims_cid() != Some(cid) || (voice && self.ims.voice_cid != Some(cid)) {
++            return false;
++        }
++        self.ims.tokens.insert(token, Traffic { cid, voice });
++        true
++    }
++}
+diff --git a/daemons/radio-hal/src/radio.rs b/daemons/radio-hal/src/radio.rs
+--- a/daemons/radio-hal/src/radio.rs
++++ b/daemons/radio-hal/src/radio.rs
+@@ -204,6 +204,7 @@
+     /// `IRadioVoiceIndication.callStateChanged`: the list
+     /// [`Radio::current_calls`] answers has changed.
+     fn call_state_changed(&self);
++    fn ims_lost(&self, _token: i32, _reason: ImsLoss) {}
+     /// `IRadioDataIndication.dataCallListChanged`: every active call.
+     fn data_call_list_changed(&self, calls: &[DataCallResult]);
+ }
+@@ -232,6 +233,9 @@
+     }
+     fn new_sms_on_sim(&self, record: i32) {
+         (**self).new_sms_on_sim(record)
++    }
++    fn ims_lost(&self, token: i32, reason: ImsLoss) {
++        (**self).ims_lost(token, reason)
+     }
+     fn call_state_changed(&self) {
+         (**self).call_state_changed()
+@@ -581,6 +585,7 @@
+     /// that `calls` follows it without asking.
+     call_indications: bool,
+     data: Data<T>,
++    ims: ims::Sessions,
+     cb: C,
+ }
+ 
+@@ -630,6 +635,7 @@
+             calls: CallTable::default(),
+             call_indications: false,
+             data: Data::default(),
++            ims: ims::Sessions::default(),
+             cb,
+         }
+     }
+@@ -1026,6 +1032,7 @@
+                     _ => {}
+                 }
+             }
++            self.revalidate_ims();
+             if card_status {
+                 self.provision();
+             }
+@@ -1192,7 +1199,10 @@
+                 self.lte_info = Some(i);
+             }
+             Ok(_) => {}
+-            Err(e) => warn!("NAS Get System Info: {e}"),
++            Err(e) => {
++                self.lte_info = None;
++                warn!("NAS Get System Info: {e}");
++            }
+         }
+     }
+ 
+@@ -2775,6 +2785,7 @@
+         if !on && was == Some(true) {
+             self.data.close_gate(Some(Instant::now() + dat::GATE_POLL));
+         }
++        self.revalidate_ims();
+         error::NONE
+     }
+ 
+@@ -2788,6 +2799,7 @@
+             // Android ends its own calls; the check takes what it leaves.
+             self.data.close_gate(Some(Instant::now() + dat::GATE_POLL));
+         }
++        self.revalidate_ims();
+         error::NONE
+     }
+ 
+@@ -2927,6 +2939,7 @@
+         );
+         debug!("data call {}: {r:?}", r.cid);
+         self.data.calls.push(call);
++        self.revalidate_ims();
+         (error::NONE, r)
+     }
+ 
+@@ -2973,6 +2986,7 @@
+             self.data.calls.len()
+         );
+         for call in std::mem::take(&mut self.data.calls) {
++            self.ims.disconnect(call.cid(), &self.cb);
+             let t = self.data.teardown(platform.clone(), call, true);
+             self.data.ending.push(t);
+         }
+@@ -3006,6 +3020,7 @@
+         let platform = self.data.platform.clone().expect("calls need a platform");
+         info!("deactivateDataCall {cid}");
+         let call = self.data.calls.remove(i);
++        self.ims.disconnect(call.cid(), &self.cb);
+         Ok(self.data.teardown(platform, call, true))
+     }
+ 
+@@ -3062,6 +3077,7 @@
+             changed = true;
+             if call.legs.is_empty() {
+                 let call = self.data.calls.remove(i);
++                self.ims.disconnect(call.cid(), &self.cb);
+                 if let Some(p) = self.data.platform.clone() {
+                     self.data.teardown(p, call, false).run();
+                 }
+@@ -3070,6 +3086,9 @@
+                     call.remove_lost_addresses(p, &before);
+                 }
+                 call.update_result();
++                if call.profile.ims {
++                    self.ims.disconnect(call.cid(), &self.cb);
++                }
+                 i += 1;
+             }
+         }
+@@ -3086,6 +3105,9 @@
+         self.data.format_set = false;
+         self.data.generation += 1;
+         let calls: Vec<Call<T>> = self.data.calls.drain(..).collect();
++        for call in &calls {
++            self.ims.disconnect(call.cid(), &self.cb);
++        }
+         if calls.is_empty() {
+             return;
+         }
+@@ -4837,6 +4859,49 @@
+         assert_eq!(r.current_calls().0, error::RADIO_NOT_AVAILABLE);
+     }
+ 
++    #[test]
++    fn voice_tracking_resumes_after_a_modem_restart() {
++        let m = Modem::new();
++        m.no_sim_online();
++        let mut r = m.radio();
++        assert_eq!(m.voice.payloads(voice::msg::INDICATION_REGISTER).len(), 1);
++        assert_eq!(m.voice.payloads(voice::msg::GET_ALL_CALL_INFO).len(), 1);
++
++        r.callbacks().clear();
++        m.voice.indicate(
++            voice::msg::ALL_CALL_STATUS,
++            &call_ind(&[(1, cs::CONVERSATION, MO, "123")]),
++        );
++        r.process(Svc::Voice);
++        assert_eq!(r.callbacks().log(), vec![Cb::CallState]);
++
++        r.callbacks().clear();
++        r.detach();
++        let log = r.callbacks().log();
++        assert_eq!(log.iter().filter(|c| **c == Cb::CallState).count(), 1);
++        assert_eq!(r.current_calls().0, error::RADIO_NOT_AVAILABLE);
++
++        r.callbacks().clear();
++        r.attach(m.clients());
++        assert_eq!(m.voice.payloads(voice::msg::INDICATION_REGISTER).len(), 2);
++        assert_eq!(m.voice.payloads(voice::msg::GET_ALL_CALL_INFO).len(), 2);
++        assert!(!r.callbacks().log().contains(&Cb::CallState));
++
++        r.callbacks().clear();
++        m.voice.indicate(
++            voice::msg::ALL_CALL_STATUS,
++            &call_ind(&[(2, cs::INCOMING, MT, "456")]),
++        );
++        r.process(Svc::Voice);
++        assert_eq!(r.callbacks().log(), vec![Cb::CallState]);
++
++        m.voice
++            .reply(voice::msg::GET_ALL_CALL_INFO, fail(error_code::INTERNAL, &[]));
++        let (e, calls) = r.current_calls();
++        assert_eq!((e, calls.len()), (error::NONE, 1));
++        assert_eq!(calls[0].index, 2);
++    }
++
+     /// Indications that arrive while a Voice request waits are applied with
+     /// it, not left queued until the socket is readable again.
+     #[test]
+@@ -5495,6 +5560,175 @@
+         r.set_data_roaming_allowed(true);
+         r.set_user_data_enabled(false);
+         assert_eq!(r.data.gate(true, true), Err(Closed::SwitchOff));
++    }
++
++    #[test]
++    fn ims_profile_and_servers_from_wds() {
++        let (m, d, mut r) = setup(true);
++        m.nas.indicate(nas::msg::SERVING_SYSTEM, &lte_home_tlvs());
++        r.process(Svc::Nas);
++        r.lte_info = Some(nas::LteSystemInfo {
++            ims_voice: Some(true),
++            ..Default::default()
++        });
++        let mut current = settings();
++        current.extend_from_slice(&[0x23, 5, 0, 1, 1, 2, 0, 192]);
++        current.extend_from_slice(&[0x2e, 17, 0, 1]);
++        current.extend_from_slice(&"2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
++        {
++            let mut replies = d.wds_replies.borrow_mut();
++            replies.insert(wds::msg::GET_PROFILE_LIST, ok(&[1, 4, 0, 1, 0, 2, 0]));
++            replies.insert(wds::msg::GET_PROFILE_SETTINGS,
++                ok(&[0x14, 3, 0, b'I', b'M', b'S', 0x1f, 1, 0, 1]));
++            replies.insert(wds::msg::GET_CURRENT_SETTINGS, ok(&current));
++        }
++        let mut p = profile(protocol::IPV4V6);
++        p.ims = true;
++        p.apn = "ims".into();
++        let (e, result) = r.setup_data_call(&p);
++        assert_eq!(e, error::NONE);
++        assert_eq!(result.pcscf, ["192.0.2.1", "2001:db8::1"]);
++        assert!(r.ims_registration(true));
++        for (i, family) in [ip_family::IPV4, ip_family::IPV6].into_iter().enumerate() {
++            assert_eq!(
++                d.wds_svc(i).last(wds::msg::START_NETWORK).1,
++                StartNetwork {
++                    apn: "ims",
++                    auth: None,
++                    username: "",
++                    password: "",
++                    ip_family: Some(family),
++                    profile_3gpp: Some(2),
++                }
++                .encode()
++                .unwrap()
++            );
++        }
++        d.wds_svc(0).indicate(wds::msg::PACKET_SERVICE_STATUS, &[1, 2, 0, 1, 0]);
++        r.process_data();
++        assert_eq!(r.data.calls.len(), 1);
++        assert_eq!(r.data.calls[0].result.pcscf, ["2001:db8::1"]);
++    }
++
++    fn active_ims() -> (Modem, Rc<DataSim>, Radio<MockT, Recorder>) {
++        let (m, d, mut r) = setup(true);
++        assert!(!r.start_ims(1, false));
++        m.nas.indicate(nas::msg::SERVING_SYSTEM, &lte_home_tlvs());
++        r.process(Svc::Nas);
++        r.setup_data_call(&profile(protocol::IP));
++        r.lte_info = Some(nas::LteSystemInfo {
++            ims_voice: Some(true),
++            ..Default::default()
++        });
++        assert!(!r.start_ims(1, false));
++        r.data.calls[0].profile.ims = true;
++        assert!(!r.start_ims(1, false));
++        r.data.calls[0].result.pcscf.push("192.0.2.1".into());
++        let w = d.wds_svc(0);
++        w.reply(wds::msg::PACKET_SERVICE_STATUS, ok(&[1, 1, 0, 2]));
++        w.reply(wds::msg::GET_DORMANCY_STATUS, ok(&[1, 1, 0, 1]));
++        assert!(!r.start_ims(1, false));
++        w.reply(wds::msg::GET_DORMANCY_STATUS, ok(&[1, 1, 0, 2]));
++        assert!(r.start_ims(1, false));
++        assert!(!r.start_ims(2, true));
++        assert!(r.ims_registration(true));
++        assert!(r.start_ims(2, true));
++        (m, d, r)
++    }
++
++    #[test]
++    fn failed_ims_modification_keeps_the_existing_session() {
++        let (_m, d, mut r) = active_ims();
++        r.callbacks().clear();
++        d.wds_svc(0).reply(wds::msg::GET_DORMANCY_STATUS, ok(&[1, 1, 0, 1]));
++        assert!(!r.start_ims(2, true));
++        assert!(r.callbacks().log().is_empty());
++        assert!(r.ims_registration(false));
++        assert_eq!(r.callbacks().log(), vec![Cb::ImsLost(2, ImsLoss::Ineligible)]);
++    }
++
++    #[test]
++    fn ims_callback_replacement_forgets_registration_and_tokens() {
++        let (_m, _d, mut r) = active_ims();
++        r.callbacks().clear();
++        r.reset_ims();
++        assert!(!r.start_ims(3, true));
++        assert!(r.ims_registration(true));
++        assert!(r.start_ims(4, true));
++        assert!(r.ims_registration(false));
++        assert_eq!(r.callbacks().log(), vec![Cb::ImsLost(4, ImsLoss::Ineligible)]);
++    }
++
++    #[test]
++    fn ims_stopped_tokens_are_not_failed_on_modem_loss() {
++        let (_m, _d, mut r) = active_ims();
++        r.callbacks().clear();
++        r.stop_ims(2);
++        r.stop_ims(2);
++        r.detach();
++        let lost: Vec<_> = r.callbacks().log().into_iter()
++            .filter(|e| matches!(e, Cb::ImsLost(..))).collect();
++        assert_eq!(lost, vec![Cb::ImsLost(1, ImsLoss::Disconnected)]);
++        assert!(!r.start_ims(3, true));
++    }
++
++    #[test]
++    fn ims_expires_when_voice_support_is_withdrawn() {
++        let (_m, _d, mut r) = active_ims();
++        r.callbacks().clear();
++        r.lte_info.as_mut().unwrap().ims_voice = Some(false);
++        r.revalidate_ims();
++        assert_eq!(r.callbacks().log(), vec![
++            Cb::ImsLost(1, ImsLoss::Ineligible),
++            Cb::ImsLost(2, ImsLoss::Ineligible),
++        ]);
++        assert!(!r.ims_registration(true));
++    }
++
++    #[test]
++    fn ims_expires_on_fallback_even_with_a_connected_pdn() {
++        let (m, _d, mut r) = active_ims();
++        r.callbacks().clear();
++        assert!(r.ims_registration(false));
++        assert_eq!(r.callbacks().log(), vec![Cb::ImsLost(2, ImsLoss::Ineligible)]);
++        assert!(r.ims_registration(true));
++        assert!(r.start_ims(3, true));
++        r.callbacks().clear();
++        let mut gsm = lte_home_tlvs();
++        gsm[8] = nas::radio_interface::GSM as u8;
++        m.nas.indicate(nas::msg::SERVING_SYSTEM, &gsm);
++        r.process(Svc::Nas);
++        assert_eq!(r.data.calls.len(), 1);
++        assert_ne!(r.state.data_registration().rat, ril_core::aidl::RadioTechnology::Lte);
++        m.nas.indicate(nas::msg::SERVING_SYSTEM, &lte_home_tlvs());
++        r.process(Svc::Nas);
++        r.lte_info = Some(nas::LteSystemInfo {
++            ims_voice: Some(true),
++            ..Default::default()
++        });
++        assert!(r.start_ims(4, false));
++        assert!(!r.start_ims(5, true));
++        r.set_user_data_enabled(false);
++        r.set_user_data_enabled(false);
++        let lost: Vec<_> = r.callbacks().log().into_iter()
++            .filter(|e| matches!(e, Cb::ImsLost(..))).collect();
++        assert_eq!(lost, vec![
++            Cb::ImsLost(1, ImsLoss::Ineligible),
++            Cb::ImsLost(3, ImsLoss::Ineligible),
++            Cb::ImsLost(4, ImsLoss::Ineligible),
++        ]);
++    }
++
++    #[test]
++    fn ims_requires_live_lte_and_forgets_disconnected_sessions() {
++        let (_m, d, mut r) = active_ims();
++        let w = d.wds_svc(0);
++        r.stop_ims(1);
++        r.callbacks().clear();
++        w.indicate(wds::msg::PACKET_SERVICE_STATUS, &[1, 2, 0, 1, 0]);
++        r.process_data();
++        assert_eq!(r.callbacks().log(), vec![Cb::ImsLost(2, ImsLoss::Disconnected), Cb::DataCalls(vec![])]);
++        assert!(!r.ims_registration(true));
+     }
+ 
+     #[test]
+@@ -6195,3 +6429,6 @@
+         assert!(!d.wds_svc(0).sent_ids().contains(&0x0028));
+     }
+ }
++
++mod ims;
++pub use ims::ImsLoss;
+diff --git a/daemons/radio-hal/src/testutil.rs b/daemons/radio-hal/src/testutil.rs
+--- a/daemons/radio-hal/src/testutil.rs
++++ b/daemons/radio-hal/src/testutil.rs
+@@ -5,7 +5,7 @@
+ //! hand from libqmi's TLV layouts, like ril-core's tests.
+ 
+ use crate::data::DataPlatform;
+-use crate::radio::{Callbacks, Clients, Radio, SlotStatus};
++use crate::radio::{Callbacks, ImsLoss, Clients, Radio, SlotStatus};
+ use crate::rmnet::{link_mtu, LinkSpec, Links};
+ use qmi::uim::{app_state, app_type, card_state, pin_state};
+ use qmi::{dms, dpm, nas, uim, voice, wda, wds, wms, Message, MessageType, Transport};
+@@ -195,6 +195,7 @@
+ /// What a [`Recorder`] was told.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum Cb {
++    ImsLost(i32, ImsLoss),
+     Radio(RadioState),
+     /// Card state of the slot status passed.
+     Sim(i32),
+@@ -232,6 +233,9 @@
+ }
+ 
+ impl Callbacks for Recorder {
++    fn ims_lost(&self, token: i32, reason: ImsLoss) {
++        self.push(Cb::ImsLost(token, reason));
++    }
+     fn radio_state_changed(&self, state: RadioState) {
+         self.push(Cb::Radio(state));
+     }

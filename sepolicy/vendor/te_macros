@@ -1,0 +1,26 @@
+# bronco_script(domain): a root shell script started by init from /vendor/bin
+define(`bronco_script', `
+type $1, domain;
+type $1_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain($1)
+allow $1 vendor_shell_exec:file rx_file_perms;
+allow $1 vendor_toolbox_exec:file rx_file_perms;
+allow $1 vendor_file:file rx_file_perms;
+allow $1 kmsg_device:chr_file w_file_perms;
+allow $1 proc_cmdline:file r_file_perms;
+')
+
+# bronco_load_modules(domain)
+define(`bronco_load_modules', `
+typeattribute $1 bronco_module_loader;
+')
+
+# gpu_access(domain): draw with Mesa
+define(`gpu_access', `
+allow $1 gpu_device:dir r_dir_perms;
+allow $1 gpu_device:chr_file rw_file_perms;
+r_dir_file($1, sysfs_gpu)
+')
+
+# Omit these from the platform's broad recovery and fastbootd block rules.
+define(`recovery_block_exclusions', `-persist_ro_block_device -identity_block_device -fsg_block_device -modem_block_device -ufs_disk_device')

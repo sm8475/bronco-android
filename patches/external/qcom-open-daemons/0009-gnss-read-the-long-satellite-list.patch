@@ -1,0 +1,314 @@
+Subject: [PATCH] gnss: read the long satellite list
+
+Newer modems send only this one, so apps saw no satellites.
+---
+diff --git a/crates/gnss-core/src/aidl.rs b/crates/gnss-core/src/aidl.rs
+index 520c4cf..58e589b 100644
+--- a/crates/gnss-core/src/aidl.rs
++++ b/crates/gnss-core/src/aidl.rs
+@@ -116,6 +116,8 @@ pub struct GnssSvInfo {
+     pub baseband_c_n0_db_hz: f32,
+     pub elevation_degrees: f32,
+     pub azimuth_degrees: f32,
++    /// 0 if unknown.
++    pub carrier_frequency_hz: i64,
+     /// [`sv_flags`] bits.
+     pub sv_flag: i32,
+     pub elapsed_realtime: Option<ElapsedRealtime>,
+diff --git a/crates/gnss-core/src/state.rs b/crates/gnss-core/src/state.rs
+index 1f850b5..4ffcf69 100644
+--- a/crates/gnss-core/src/state.rs
++++ b/crates/gnss-core/src/state.rs
+@@ -481,6 +481,8 @@ mod tests {
+                     elevation_deg: 0.0,
+                     azimuth_deg: 0.0,
+                     snr_dbhz: 30.0,
++                    glonass_channel: 0,
++                    signal: 0,
+                 })
+                 .collect(),
+         })
+diff --git a/crates/gnss-core/src/sv.rs b/crates/gnss-core/src/sv.rs
+index 04759b1..eb9df94 100644
+--- a/crates/gnss-core/src/sv.rs
++++ b/crates/gnss-core/src/sv.rs
+@@ -3,17 +3,15 @@
+ //! LOC GNSS SV Info to `GnssSvInfo`.
+ //!
+ //! LOC names a satellite by its system ([`qmi::loc::system`]) and an id.
+-//! The ids are taken to follow the NMEA 0183 numbering (GPS 1-32, SBAS
+-//! 33-64 for PRN 120-151, GLONASS 65-88 for slots 1-24) and, for the newer
+-//! constellations, the offsets common in Qualcomm-based NMEA output
+-//! (BeiDou 201-263, Galileo 301-336). [`android_svid`] accepts both these
+-//! and Android's own ranges, so either numbering works; ids in neither
+-//! are dropped. The numbering is a **guess until the first hardware run**,
+-//! which lists the raw ids per system (they say nothing about the
+-//! position).
++//! The ids follow the NMEA 0183 numbering (GPS 1-32, SBAS 33-64 for PRN
++//! 120-151, GLONASS 65-88 for slots 1-24) and, for the newer constellations,
++//! the offsets common in Qualcomm-based NMEA output (BeiDou 201-263, Galileo
++//! 301-336). The long list of newer modems has GLONASS slots 1-24 instead,
++//! while the fix's used-satellite list keeps 65-88. [`android_svid`] accepts
++//! these and Android's own ranges; other ids are dropped.
+ 
+ use crate::aidl::{sv_flags, ElapsedRealtime, GnssConstellationType, GnssSvInfo};
+-use qmi::loc::{sv_valid, system, SvInfo, SvInfoReport};
++use qmi::loc::{signal, sv_valid, system, SvInfo, SvInfoReport};
+ 
+ /// The Android constellation of a LOC system; `Unknown` for systems this
+ /// crate doesn't map.
+@@ -82,16 +80,14 @@ fn unique_id(c: GnssConstellationType, id: u16) -> bool {
+ ///   (the AIDL allows C/N0 0 for satellites only searched for); negative
+ ///   or non-finite C/N0 is 0 too. LOC has one C/N0 per satellite, so
+ ///   `basebandCN0DbHz` (a mandatory field) gets the same value.
+-/// - No ephemeris or almanac flags yet: libqmi documents the navigation
+-///   data byte as an enum ([`qmi::loc::nav_data`]), other descriptions as a
+-///   bit mask, and reporting them the wrong way round is worse than not
+-///   at all. The first hardware run decides.
++/// - Ephemeris and almanac flags only from the long list, where the
++///   navigation data byte is a bit mask.
+ pub fn gnss_sv_infos(r: &SvInfoReport, used: &[u16], elapsed_ns: i64) -> Vec<GnssSvInfo> {
+     let unique = r
+         .satellites
+         .iter()
+         .filter(|s| mapped(s).is_some())
+-        .all(|s| unique_id(constellation(s.system), s.sv_id));
++        .all(|s| unique_id(constellation(s.system), used_id(s)));
+     let used = if unique { used } else { &[] };
+     r.satellites
+         .iter()
+@@ -110,15 +106,48 @@ fn mapped(s: &SvInfo) -> Option<(GnssConstellationType, i32)> {
+     Some((c, android_svid(c, s.sv_id)?))
+ }
+ 
++/// The satellite's id in the fix's used-satellite list.
++fn used_id(s: &SvInfo) -> u16 {
++    match (s.system, s.sv_id) {
++        (system::GLONASS, 1..=25) => s.sv_id + 64,
++        _ => s.sv_id,
++    }
++}
++
++fn carrier_frequency_hz(s: &SvInfo) -> Option<i64> {
++    Some(match s.signal {
++        signal::GPS_L1CA | signal::GALILEO_E1 | signal::BEIDOU_B1C => 1_575_420_000,
++        signal::GPS_L5 | signal::GALILEO_E5A | signal::BEIDOU_B2A => 1_176_450_000,
++        signal::BEIDOU_B1I => 1_561_098_000,
++        signal::GLONASS_G1 if (1..=14).contains(&s.glonass_channel) => {
++            1_602_000_000 + (i64::from(s.glonass_channel) - 8) * 562_500
++        }
++        _ => return None,
++    })
++}
++
+ fn gnss_sv_info(s: &SvInfo, used: &[u16], elapsed_ns: i64) -> Option<GnssSvInfo> {
+     let (c, svid) = mapped(s)?;
+     let has = |bit| s.valid & bit != 0;
+     let finite = |ok: bool, v: f32| if ok && v.is_finite() { v } else { 0.0 };
+     let cn0 = finite(has(sv_valid::SNR), s.snr_dbhz).max(0.0);
+     let mut flags = sv_flags::NONE;
+-    if used.contains(&s.sv_id) {
++    // The other signal of a used satellite may not be received.
++    if used.contains(&used_id(s)) && (s.signal == 0 || cn0 > 0.0) {
+         flags |= sv_flags::USED_IN_FIX;
+     }
++    if s.signal != 0 && has(sv_valid::SVINFO_MASK) {
++        if s.nav_data & 1 != 0 {
++            flags |= sv_flags::HAS_EPHEMERIS_DATA;
++        }
++        if s.nav_data & 2 != 0 {
++            flags |= sv_flags::HAS_ALMANAC_DATA;
++        }
++    }
++    let carrier = carrier_frequency_hz(s);
++    if carrier.is_some() {
++        flags |= sv_flags::HAS_CARRIER_FREQUENCY;
++    }
+     Some(GnssSvInfo {
+         svid,
+         constellation: c,
+@@ -126,6 +155,7 @@ fn gnss_sv_info(s: &SvInfo, used: &[u16], elapsed_ns: i64) -> Option<GnssSvInfo>
+         baseband_c_n0_db_hz: cn0,
+         elevation_degrees: finite(has(sv_valid::ELEVATION), s.elevation_deg),
+         azimuth_degrees: finite(has(sv_valid::AZIMUTH), s.azimuth_deg),
++        carrier_frequency_hz: carrier.unwrap_or(0),
+         sv_flag: flags,
+         elapsed_realtime: Some(ElapsedRealtime::at(elapsed_ns)),
+     })
+@@ -155,6 +185,8 @@ mod tests {
+             elevation_deg: 30.0,
+             azimuth_deg: 120.0,
+             snr_dbhz: snr,
++            glonass_channel: 0,
++            signal: 0,
+         }
+     }
+ 
+@@ -215,6 +247,7 @@ mod tests {
+                 baseband_c_n0_db_hz: 31.5,
+                 elevation_degrees: 30.0,
+                 azimuth_degrees: 120.0,
++                carrier_frequency_hz: 0,
+                 sv_flag: sv_flags::USED_IN_FIX,
+                 elapsed_realtime: Some(ElapsedRealtime::at(77)),
+             }
+@@ -231,6 +264,39 @@ mod tests {
+         assert_eq!(l[3].sv_flag, sv_flags::USED_IN_FIX);
+     }
+ 
++    #[test]
++    fn long_list() {
++        let with = |system, id, snr, signal| SvInfo {
++            nav_data: 3,
++            signal,
++            glonass_channel: 9,
++            ..sv(ALL, system, id, snr)
++        };
++        let r = SvInfoReport {
++            altitude_assumed: false,
++            satellites: vec![
++                with(system::GPS, 5, 30.0, signal::GPS_L1CA),
++                with(system::GLONASS, 5, 23.0, signal::GLONASS_G1),
++                with(system::GPS, 8, 28.0, signal::GPS_L1CA),
++                with(system::GPS, 8, 0.0, signal::GPS_L5),
++            ],
++        };
++        // GLONASS 5 is 69 in the used list, GPS 5 isn't used.
++        let l = gnss_sv_infos(&r, &[8, 69], 0);
++        let used: Vec<bool> = l
++            .iter()
++            .map(|s| s.sv_flag & sv_flags::USED_IN_FIX != 0)
++            .collect();
++        assert_eq!(used, [false, true, true, false]);
++        let hz: Vec<i64> = l.iter().map(|s| s.carrier_frequency_hz).collect();
++        assert_eq!(
++            hz,
++            [1_575_420_000, 1_602_562_500, 1_575_420_000, 1_176_450_000]
++        );
++        let nav = sv_flags::HAS_EPHEMERIS_DATA | sv_flags::HAS_ALMANAC_DATA;
++        assert!(l.iter().all(|s| s.sv_flag & nav == nav));
++    }
++
+     #[test]
+     fn used_needs_unique_ids() {
+         // Per-system numbering: used id 5 could be either satellite.
+diff --git a/crates/qmi/src/loc.rs b/crates/qmi/src/loc.rs
+index 6c53719..284a3a2 100644
+--- a/crates/qmi/src/loc.rs
++++ b/crates/qmi/src/loc.rs
+@@ -294,6 +294,22 @@ pub struct SvInfo {
+     pub azimuth_deg: f32,
+     /// C/N0 in dB-Hz.
+     pub snr_dbhz: f32,
++    /// GLONASS frequency channel plus 8; 0 in the short list.
++    pub glonass_channel: u8,
++    /// [`signal`] bit; 0 in the short list.
++    pub signal: u64,
++}
++
++/// The signal of an entry in the long list: a satellite has one entry each.
++pub mod signal {
++    pub const GPS_L1CA: u64 = 1 << 0;
++    pub const GPS_L5: u64 = 1 << 3;
++    pub const GLONASS_G1: u64 = 1 << 4;
++    pub const GALILEO_E1: u64 = 1 << 6;
++    pub const GALILEO_E5A: u64 = 1 << 7;
++    pub const BEIDOU_B1I: u64 = 1 << 9;
++    pub const BEIDOU_B1C: u64 = 1 << 10;
++    pub const BEIDOU_B2A: u64 = 1 << 19;
+ }
+ 
+ impl Decode for SvInfo {
+@@ -308,6 +324,8 @@ impl Decode for SvInfo {
+             elevation_deg: r.read()?,
+             azimuth_deg: r.read()?,
+             snr_dbhz: r.read()?,
++            glonass_channel: 0,
++            signal: 0,
+         })
+     }
+ }
+@@ -325,11 +343,36 @@ impl SvInfoReport {
+     pub fn parse(m: &Message) -> Result<Self, DecodeError> {
+         Ok(SvInfoReport {
+             altitude_assumed: m.require(0x01)?,
+-            satellites: m
+-                .decode_tlv(0x10, |r| r.var_array(LenPrefix::U8))?
+-                .unwrap_or_default(),
++            satellites: match m.decode_tlv(0x10, |r| r.var_array(LenPrefix::U8))? {
++                Some(short) => short,
++                None => Self::long_list(m)?,
++            },
+         })
+     }
++
++    /// Newer modems send only this list: TLV 0x11, the short list's entries
++    /// with the GLONASS channel added, and TLV 0x12, the signal of each.
++    fn long_list(m: &Message) -> Result<Vec<SvInfo>, DecodeError> {
++        let mut list: Vec<SvInfo> = m
++            .decode_tlv(0x11, |r| {
++                let n: u8 = r.read()?;
++                (0..n)
++                    .map(|_| {
++                        let mut s: SvInfo = r.read()?;
++                        s.glonass_channel = r.read()?;
++                        Ok(s)
++                    })
++                    .collect()
++            })?
++            .unwrap_or_default();
++        let signals: Vec<u64> = m
++            .decode_tlv(0x12, |r| r.var_array(LenPrefix::U8))?
++            .unwrap_or_default();
++        for (s, signal) in list.iter_mut().zip(signals) {
++            s.signal = signal;
++        }
++        Ok(list)
++    }
+ }
+ 
+ /// GPS week and time of week (Position Report TLV 0x27).
+@@ -561,6 +604,30 @@ mod tests {
+     use crate::service::testutil::*;
+     use crate::{Client, Encode, MessageType};
+ 
++    #[test]
++    fn long_satellite_list() {
++        let entry = [
++            0xfb, 0, 0, 0, 5, 0, 0, 0, 5, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 0x42, 0, 0, 0x58, 0x43, 0,
++            0, 0xbc, 0x41, 9,
++        ];
++        let tlvs = TlvWriter::new()
++            .put(0x01, &0u8)
++            .put_bytes(0x11, &[&[1][..], &entry].concat())
++            .put_var_array(0x12, &[signal::GLONASS_G1], LenPrefix::U8)
++            .finish()
++            .unwrap();
++        let m = Message::new(MessageType::Indication, 0, msg::GNSS_SV_INFO, tlvs).unwrap();
++        let r = SvInfoReport::parse(&m).unwrap();
++        assert_eq!(r.satellites.len(), 1);
++        let s = &r.satellites[0];
++        assert_eq!((s.system, s.sv_id, s.nav_data), (system::GLONASS, 5, 3));
++        assert_eq!(
++            (s.elevation_deg, s.azimuth_deg, s.snr_dbhz),
++            (32.0, 216.0, 23.5)
++        );
++        assert_eq!((s.glonass_channel, s.signal), (9, signal::GLONASS_G1));
++    }
++
+     #[test]
+     fn xtra_parts() {
+         assert_eq!(inject_xtra_data_requests(&[]), None);
+diff --git a/daemons/gnss-hal/src/hal/convert.rs b/daemons/gnss-hal/src/hal/convert.rs
+index 39cae96..b3cca34 100644
+--- a/daemons/gnss-hal/src/hal/convert.rs
++++ b/daemons/gnss-hal/src/hal/convert.rs
+@@ -51,7 +51,7 @@ pub fn sv_info(s: &aidl::GnssSvInfo) -> GnssSvInfo {
+         basebandCN0DbHz: s.baseband_c_n0_db_hz,
+         elevationDegrees: s.elevation_degrees,
+         azimuthDegrees: s.azimuth_degrees,
+-        carrierFrequencyHz: 0,
++        carrierFrequencyHz: s.carrier_frequency_hz,
+         svFlag: s.sv_flag,
+         signalType: None,
+         elapsedRealtime: s.elapsed_realtime.as_ref().map(elapsed),

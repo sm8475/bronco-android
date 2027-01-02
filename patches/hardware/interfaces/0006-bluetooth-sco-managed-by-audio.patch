@@ -1,0 +1,43 @@
+bluetooth: keep the headset stream on when Android manages the SCO link
+
+With bluetooth.sco.managed_by_audio the framework never sends BT_SCO=on, so any
+other headset parameter switched the running output stream off.
+
+diff --git a/audio/aidl/default/bluetooth/StreamBluetooth.cpp b/audio/aidl/default/bluetooth/StreamBluetooth.cpp
+index 782c51c..6ddde2d 100644
+--- a/audio/aidl/default/bluetooth/StreamBluetooth.cpp
++++ b/audio/aidl/default/bluetooth/StreamBluetooth.cpp
+@@ -20,6 +20,7 @@
+ #define LOG_TAG "AHAL_StreamBluetooth"
+ #include <Log.h>
+ #include <Utils.h>
++#include <android-base/properties.h>
+ #include <audio_utils/clock.h>
+ 
+ #include "core-impl/StreamBluetooth.h"
+@@ -296,10 +297,14 @@ ndk::ScopedAStatus StreamBluetooth::bluetoothParametersUpdated() {
+     bool hasLeParam, enableLe;
+     auto btLe = mBluetoothLe.lock();
+     hasLeParam = btLe != nullptr && btLe->isEnabled(&enableLe).isOk();
++    // The framework never sends BT_SCO when it controls the SCO link by opening
++    // and closing the streams, so the parameter says nothing in that case.
++    static const bool scoManagedByAudio =
++            ::android::base::GetBoolProperty("bluetooth.sco.managed_by_audio", false);
+     bool hasScoParam;
+     Bluetooth::ScoConfig scoConfig;
+     auto btHfp = mBluetoothHfp.lock();
+-    hasScoParam = btHfp != nullptr && btHfp->setScoConfig({}, &scoConfig).isOk();
++    hasScoParam = !scoManagedByAudio && btHfp != nullptr && btHfp->setScoConfig({}, &scoConfig).isOk();
+     std::lock_guard guard(mLock);
+     if (mBtDeviceProxy != nullptr) {
+         if ((hasA2dpParam && mBtDeviceProxy->isA2dp() && !applyParam(mBtDeviceProxy, enableA2dp)) ||
+@@ -311,7 +316,8 @@ ndk::ScopedAStatus StreamBluetooth::bluetoothParametersUpdated() {
+         }
+         mEnabled = (mBtDeviceProxy->isA2dp() && enableA2dp) ||
+                    (mBtDeviceProxy->isLeAudio() && enableLe) ||
+-                   (mBtDeviceProxy->isHfp() && scoConfig.isEnabled.value().value);
++                   (mBtDeviceProxy->isHfp() &&
++                    (scoManagedByAudio || scoConfig.isEnabled.value().value));
+         LOG(INFO) << __func__ << ": mEnabled: " << mEnabled;
+     }
+     return ndk::ScopedAStatus::ok();

@@ -1,0 +1,35 @@
+on property:sys.boot_completed=1
+    start audio-modules
+
+# Measures the speakers if this phone has no values yet, otherwise it ends at once.
+on property:vendor.audio.card=present
+    start vendor.speaker-calibration
+
+on property:vendor.audio.card=present && property:init.svc.vendor.speaker-calibration=stopped
+    setprop vendor.audio.card ready
+
+# The service looks at the card only when it starts.
+on property:vendor.audio.card=ready
+    restart vendor.audio-hal-aidl
+
+# Gives the audio DSP the echo canceller for calls, a file in the dsp partition.
+on property:vendor.audio.card=present
+    start vendor.adsprpcd
+
+service vendor.adsprpcd /vendor/bin/adsprpcd audiopd
+    user system
+    group system
+    setenv ADSP_LIBRARY_PATH /mnt/vendor/dsp/adsp
+    disabled
+
+service vendor.speaker-calibration /vendor/bin/speaker-calibration
+    user audioserver
+    group audio
+    disabled
+    oneshot
+
+service audio-modules /vendor/bin/audio-modules
+    user root
+    group root
+    disabled
+    oneshot

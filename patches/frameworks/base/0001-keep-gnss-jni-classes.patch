@@ -1,0 +1,13 @@
+--- a/services/proguard.flags
++++ b/services/proguard.flags
+@@ -80,6 +80,10 @@
+ -keep,allowoptimization,allowaccessmodification class com.android.server.broadcastradio.hal1.Convert { *; }
+ -keep,allowoptimization,allowaccessmodification class com.android.server.broadcastradio.hal1.Tuner { *; }
+ -keep,allowoptimization,allowaccessmodification class com.android.server.broadcastradio.hal1.TunerCallback { *; }
++# Native registration runs even on devices without FEATURE_LOCATION.
++-keep class com.android.server.location.gnss.GnssConfiguration { native <methods>; }
++-keep class com.android.server.location.gnss.GnssNetworkConnectivityHandler { native <methods>; }
++-keep class com.android.server.location.gnss.GnssVisibilityControl { native <methods>; }
+ -keep,allowoptimization,allowaccessmodification class com.android.server.location.gnss.GnssConfiguration$HalInterfaceVersion { *; }
+ -keep,allowoptimization,allowaccessmodification class com.android.server.location.gnss.GnssPowerStats { *; }
+ -keep,allowoptimization,allowaccessmodification class com.android.server.location.gnss.hal.GnssNative { *; }

@@ -1,0 +1,3684 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iljasrb <173992839+iljasrb@users.noreply.github.com>
+Subject: [PATCH] libcamera: software_isp: autofocus and better pictures
+
+Contrast autofocus for cameras with a focus lens. Sharpness is measured in 5x5 cells,
+and each cell votes for the distance where it is sharpest, so that a strong edge in the
+background does not outvote a plain object in front of it. The lens device is only open
+while its camera is in use, as that can mean a powered lens.
+
+Gain models for the OV50A, HI1336 and OV32B40. The frame length goes to the sensor, and
+photos in dim light may use longer exposures. Sensors that join four pixels can change
+to the mode with all pixels for one photo.
+
+The tone curve and the lens shading come from the tuning file, and white balance and
+exposure allow for the shading. The bits that the GPU does not read are added as their
+mean, which kept dark areas from losing blue.
+
+Run the software ISP on the GPU of Android devices, and build with bionic.
+---
+ include/libcamera/internal/camera_lens.h      |   1 +
+ .../internal/software_isp/debayer_params.h    |  12 +
+ .../internal/software_isp/software_isp.h      |   7 +-
+ .../internal/software_isp/swisp_stats.h       |  59 ++
+ .../internal/software_isp/swstats_cpu.h       |  17 +
+ include/libcamera/ipa/softisp.mojom           |  11 +-
+ src/ipa/libipa/agc.cpp                        |  13 +-
+ src/ipa/libipa/awb.cpp                        |  13 +-
+ src/ipa/libipa/awb.h                          |  11 +-
+ src/ipa/libipa/awb_bayes.cpp                  |  10 +-
+ src/ipa/libipa/awb_bayes.h                    |   3 +-
+ src/ipa/libipa/awb_grey.cpp                   |   4 +-
+ src/ipa/libipa/awb_grey.h                     |   3 +-
+ src/ipa/libipa/camera_sensor_helper.cpp       |  36 ++
+ src/ipa/softisp/algorithms/adjust.cpp         |  54 +-
+ src/ipa/softisp/algorithms/adjust.h           |  11 +
+ src/ipa/softisp/algorithms/af.cpp             | 522 ++++++++++++++++++
+ src/ipa/softisp/algorithms/af.h               | 123 +++++
+ src/ipa/softisp/algorithms/agc.cpp            |  38 +-
+ src/ipa/softisp/algorithms/agc.h              |   6 +
+ src/ipa/softisp/algorithms/awb.cpp            |  71 ++-
+ src/ipa/softisp/algorithms/blc.cpp            |  22 +-
+ src/ipa/softisp/algorithms/blc.h              |   6 +
+ src/ipa/softisp/algorithms/focus_map.cpp      | 289 ++++++++++
+ src/ipa/softisp/algorithms/focus_map.h        |  87 +++
+ src/ipa/softisp/algorithms/lsc.cpp            |  84 ++-
+ src/ipa/softisp/algorithms/lsc.h              |   4 +
+ src/ipa/softisp/algorithms/meson.build        |   2 +
+ src/ipa/softisp/ipa_context.h                 |  33 ++
+ src/ipa/softisp/softisp.cpp                   |  76 ++-
+ src/libcamera/base/thread.cpp                 |   5 +
+ src/libcamera/camera_lens.cpp                 |  18 +
+ src/libcamera/control_ids_draft.yaml          |  19 +
+ src/libcamera/egl.cpp                         | 102 +++-
+ src/libcamera/pipeline/simple/simple.cpp      |  47 +-
+ src/libcamera/shaders/bayer_1x_packed.frag    |  36 +-
+ src/libcamera/shaders/bayer_unpacked.frag     |  26 +-
+ src/libcamera/software_isp/debayer.h          |   1 +
+ src/libcamera/software_isp/debayer_cpu.h      |   1 +
+ src/libcamera/software_isp/debayer_egl.cpp    |  43 +-
+ src/libcamera/software_isp/debayer_egl.h      |  12 +-
+ src/libcamera/software_isp/meson.build        |   4 +
+ .../software_isp/module_calibration.cpp       | 127 +++++
+ .../software_isp/module_calibration.h         |  23 +
+ src/libcamera/software_isp/software_isp.cpp   |  24 +-
+ src/libcamera/software_isp/swstats_cpu.cpp    | 202 +++++++
+ 46 files changed, 2223 insertions(+), 95 deletions(-)
+ create mode 100644 src/ipa/softisp/algorithms/af.cpp
+ create mode 100644 src/ipa/softisp/algorithms/af.h
+ create mode 100644 src/ipa/softisp/algorithms/focus_map.cpp
+ create mode 100644 src/ipa/softisp/algorithms/focus_map.h
+ create mode 100644 src/libcamera/software_isp/module_calibration.cpp
+ create mode 100644 src/libcamera/software_isp/module_calibration.h
+
+diff --git a/include/libcamera/internal/camera_lens.h b/include/libcamera/internal/camera_lens.h
+index f347c5e..28e0480 100644
+--- a/include/libcamera/internal/camera_lens.h
++++ b/include/libcamera/internal/camera_lens.h
+@@ -28,6 +28,7 @@ public:
+ 
+ 	int init();
+ 	int setFocusPosition(int32_t position);
++	void release();
+ 
+ 	const std::string &model() const { return model_; }
+ 
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 300c3f2..f3b1c33 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -50,6 +50,18 @@ struct DebayerParams {
+ 	}();
+ 	alignas(4) LscLookupTable lscLut = identityLscLut;
+ 	uint64_t lscLutVersion = 0;
++
++	/*
++	 * Contrast and gamma or a measured tone curve in one table, for the GPU.
++	 * Entry i is for the brightness (i / (size - 1))^2, which gives dark tones
++	 * more entries. The first two bytes of each are the high and low byte.
++	 */
++	static constexpr unsigned int kToneSize = 256;
++	alignas(4) std::array<uint8_t, kToneSize * 4> toneLut = {};
++	uint64_t toneLutVersion = 0;
++
++	/* Autofocus moves the lens and needs the sharpness of every frame. */
++	bool focusing = false;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+index 12e70ec..b3d3c31 100644
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -47,7 +47,7 @@ LOG_DECLARE_CATEGORY(SoftwareIsp)
+ class SoftwareIsp : public Object
+ {
+ public:
+-	SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
++	SoftwareIsp(PipelineHandler *pipe, CameraSensor *sensor,
+ 		    ControlInfoMap *ipaControls);
+ 	~SoftwareIsp();
+ 
+@@ -74,6 +74,9 @@ public:
+ 	void processStats(const uint32_t frame, const uint32_t bufferId,
+ 			  const ControlList &sensorControls);
+ 
++	/* What the sensor has to be set to before it starts, if anything */
++	const ControlList &startControls() const { return startControls_; }
++
+ 	int start();
+ 	void stop();
+ 
+@@ -88,6 +91,7 @@ public:
+ 	Signal<uint32_t, uint32_t> ispStatsReady;
+ 	Signal<uint32_t, const ControlList &> metadataReady;
+ 	Signal<const ControlList &> setSensorControls;
++	Signal<int32_t> setLensPosition;
+ 
+ private:
+ 	void saveIspParams(uint32_t frame);
+@@ -104,6 +108,7 @@ private:
+ 	bool lscEnabled_;
+ 	SizeRange outputSizeLimits_;
+ 
++	ControlList startControls_;
+ 	std::unique_ptr<ipa::softisp::IPAProxySoftIsp> ipa_;
+ 	std::deque<FrameBuffer *> queuedInputBuffers_;
+ 	std::deque<FrameBuffer *> queuedOutputBuffers_;
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index 65d826f..a3a0394 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -56,6 +56,65 @@ struct SwIspStats {
+ 	 * \brief A histogram of luminance values of all the sampled pixels
+ 	 */
+ 	Histogram yHistogram;
++	/**
++	 * \brief Most cells across and down the area where sharpness is measured
++	 */
++	static constexpr unsigned int kFocusColumns = 5;
++	static constexpr unsigned int kFocusRows = 5;
++	/**
++	 * \brief Sharpness of a part of the frame
++	 */
++	struct Focus {
++		/**
++		 * \brief Sum of squared differences between neighbouring
++		 *        samples of one colour
++		 */
++		uint64_t diff;
++		/**
++		 * \brief As \a diff, but each difference multiplied by the
++		 *        one a line further down
++		 *
++		 * Noise is different on both lines and cancels out, edges are
++		 * on both.
++		 */
++		int64_t fine;
++		/** \brief The same for groups of four samples, times 64 */
++		int64_t coarse;
++		/** \brief Sum of the samples used for \a diff */
++		uint64_t sum;
++		/** \brief Number of samples used for \a diff */
++		uint64_t samples;
++	};
++	/**
++	 * \brief The cells, row by row
++	 */
++	std::array<Focus, kFocusColumns * kFocusRows> focus_;
++	/**
++	 * \brief Number of cells in use, 0 without a measurement
++	 *
++	 * An area that the application asked for is a single cell.
++	 */
++	unsigned int focusCells_;
++	/**
++	 * \brief Number of zones across and down the frame
++	 */
++	static constexpr unsigned int kZoneColumns = 16;
++	static constexpr unsigned int kZoneRows = 12;
++	/**
++	 * \brief Colours of a part of the frame, only for 10 bit packed input
++	 */
++	struct Zone {
++		/** \brief Sums of red, green and blue of the unsaturated samples */
++		std::array<uint32_t, 3> sum;
++		/** \brief Number of unsaturated samples */
++		uint32_t samples;
++		/** \brief Number of all samples */
++		uint32_t all;
++	};
++	/**
++	 * \brief The zones, row by row
++	 */
++	std::array<Zone, kZoneColumns * kZoneRows> zones_;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 6fe60e6..2a09b09 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -11,6 +11,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <stdint.h>
+ #include <vector>
+ 
+@@ -54,9 +55,11 @@ public:
+ 
+ 	int configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount = 1);
+ 	void setWindow(const Rectangle &window);
++	void setFocusWindow(const Rectangle &window);
+ 	void startFrame(uint32_t frame);
+ 	void finishFrame(uint32_t frame, uint32_t bufferId);
+ 	void processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input);
++	void processFocus(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input);
+ 
+ 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+ 	{
+@@ -68,6 +71,9 @@ public:
+ 			return;
+ 
+ 		(this->*stats0_)(src, stats_[statsBufferIndex]);
++		if (focusLine_ && y >= static_cast<unsigned int>(window_.y + focusWindow_.y) &&
++		    y < window_.y + focusWindow_.y + focusWindow_.height)
++			focusStats10P(src[1], nullptr, y - window_.y, stats_[statsBufferIndex]);
+ 	}
+ 
+ 	void processLine2(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+@@ -104,6 +110,9 @@ private:
+ 	void statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats);
+ 
+ 	void processBayerFrame2(MappedFrameBuffer &in);
++	void placeFocusWindow();
++	void focusStats10P(const uint8_t *src, const uint8_t *next, unsigned int y, SwIspStats &stats);
++	void zoneStats10P(const uint8_t *src, unsigned int y, SwIspStats &stats);
+ 	void processQuadBayerFrame(MappedFrameBuffer &in);
+ 
+ 	processFrameFn processFrame_;
+@@ -114,9 +123,17 @@ private:
+ 	bool swapLines_;
+ 
+ 	unsigned int ySkipMask_;
++	bool focusLine_ = false;
++	unsigned int focusOffset_ = 0;
+ 
+ 	Rectangle window_;
+ 
++	/* Inside window_. An empty request stands for the middle of the picture. */
++	Rectangle focusWindow_;
++	unsigned int focusColumns_ = 1;
++	unsigned int focusRows_ = 1;
++	std::atomic<uint64_t> focusRequest_ = 0;
++
+ 	Size patternSize_;
+ 
+ 	unsigned int xShift_;
+diff --git a/include/libcamera/ipa/softisp.mojom b/include/libcamera/ipa/softisp.mojom
+index 52f60d9..0e9aada 100644
+--- a/include/libcamera/ipa/softisp.mojom
++++ b/include/libcamera/ipa/softisp.mojom
+@@ -9,7 +9,10 @@ module ipa.softisp;
+ import "include/libcamera/ipa/core.mojom";
+ 
+ struct IPAConfigInfo {
++	libcamera.IPACameraSensorInfo sensorInfo;
+ 	libcamera.ControlInfoMap sensorControls;
++	int32 lensMin;
++	int32 lensMax;
+ };
+ 
+ interface IPASoftIspInterface {
+@@ -17,7 +20,9 @@ interface IPASoftIspInterface {
+ 	     libcamera.SharedFD fdStats,
+ 	     libcamera.SharedFD fdParams,
+ 	     libcamera.IPACameraSensorInfo sensorInfo,
+-	     libcamera.ControlInfoMap sensorControls)
++	     libcamera.ControlInfoMap sensorControls,
++	     array<float> moduleResponse,
++	     array<int32> lensRange)
+ 		=> (int32 ret,
+ 		    libcamera.ControlInfoMap ipaControls,
+ 		    bool ccmEnabled, bool lscEnabled,
+@@ -25,7 +30,8 @@ interface IPASoftIspInterface {
+ 	start() => (int32 ret);
+ 	stop();
+ 	configure(IPAConfigInfo configInfo)
+-		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
++		=> (int32 ret, libcamera.ControlInfoMap ipaControls,
++		    libcamera.ControlList startControls);
+ 
+ 	[async] queueRequest(uint32 frame, libcamera.ControlList sensorControls);
+ 	[async] computeParams(uint32 frame);
+@@ -36,6 +42,7 @@ interface IPASoftIspInterface {
+ 
+ interface IPASoftIspEventInterface {
+ 	setSensorControls(libcamera.ControlList sensorControls);
++	setLensPosition(int32 position);
+ 	paramsComputed(uint32 frame);
+ 	metadataReady(uint32 frame, libcamera.ControlList metadata);
+ };
+diff --git a/src/ipa/libipa/agc.cpp b/src/ipa/libipa/agc.cpp
+index 182dd73..97b0a11 100644
+--- a/src/ipa/libipa/agc.cpp
++++ b/src/ipa/libipa/agc.cpp
+@@ -414,8 +414,14 @@ int AgcAlgorithm::configure(agc::Session &session, agc::ActiveState &state,
+ 	 * to know the limits for exposure time and analogue gain. As it depends
+ 	 * on the sensor, update it with the controls.
+ 	 *
+-	 * \todo take VBLANK into account for maximum exposure time
++	 * The limit of the exposure control follows from the blanking at the
++	 * time, and longer frames allow for more. Sensors need a few lines
++	 * between the two: the most that any driver asks for is assumed.
+ 	 */
++	constexpr uint32_t kExposureMargin = 64;
++	if (v4l2VBlank.max().get<int32_t>() > v4l2VBlank.def().get<int32_t>())
++		maxExposure = std::max<int32_t>(maxExposure, frameHeights[1] - kExposureMargin);
++
+ 	session.minExposureTime = minExposure * session.lineDuration;
+ 	session.maxExposureTime = maxExposure * session.lineDuration;
+ 	session.minAnalogueGain = minGain;
+@@ -724,7 +730,10 @@ void AgcAlgorithm::process(const agc::Session &session, agc::ActiveState &state,
+ 			   ControlList &metadata)
+ {
+ 	if (!params) {
+-		processFrameDuration(session, frameContext, frameContext.minFrameDuration);
++		/* Without new statistics the exposure stays, and still has to fit. */
++		const utils::Duration exposureTime = session.lineDuration * frameContext.exposure;
++		processFrameDuration(session, frameContext,
++				     std::max(frameContext.minFrameDuration, exposureTime));
+ 		fillMetadata(session, frameContext, metadata);
+ 		return;
+ 	}
+diff --git a/src/ipa/libipa/awb.cpp b/src/ipa/libipa/awb.cpp
+index 3b95fec..b81e3af 100644
+--- a/src/ipa/libipa/awb.cpp
++++ b/src/ipa/libipa/awb.cpp
+@@ -158,6 +158,8 @@ namespace awb {
+ /**
+  * \fn AwbImplementation::init()
+  * \param[in] tuningData
++ * \param[in] moduleResponse What this camera sees of red, green and blue,
++ * compared to the one the tuning was made with
+  * \brief Initialize the algorithm by parsing \a tuningData
+  */
+ 
+@@ -198,6 +200,8 @@ namespace awb {
+ /**
+  * \brief Initialize the algorithm with the given tuning data
+  * \param[in] tuningData The tuning data to use for the algorithm
++ * \param[in] moduleResponse What this camera sees of red, green and blue,
++ * compared to the one the tuning was made with
+  *
+  * Parse \a tuningData to initialize the AWB algorithm and register controls.
+  * IPA modules are expected to call this function as part of their
+@@ -205,7 +209,8 @@ namespace awb {
+  *
+  * \return 0 on success, a negative error code otherwise
+  */
+-int AwbAlgorithmBase::init(const ValueNode &tuningData)
++int AwbAlgorithmBase::init(const ValueNode &tuningData,
++			   const RGB<double> &moduleResponse)
+ {
+ 	bayes_ = false;
+ 
+@@ -225,7 +230,7 @@ int AwbAlgorithmBase::init(const ValueNode &tuningData)
+ 
+ 	LOG(Awb, Debug) << "Using AWB algorithm: " << mode;
+ 
+-	int ret = impl_->init(tuningData);
++	int ret = impl_->init(tuningData, moduleResponse);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -252,6 +257,7 @@ int AwbAlgorithmBase::configure(awb::ActiveState &state)
+ 		state.automatic.gains = RGB<double>{ 1.0 };
+ 
+ 	state.autoEnabled = true;
++	state.updates = 0;
+ 	state.manual.colourTemperature = kDefaultColourTemperature;
+ 	state.automatic.colourTemperature = kDefaultColourTemperature;
+ 
+@@ -381,6 +387,9 @@ void AwbAlgorithmBase::process(awb::ActiveState &state,
+ 
+ 	/* Smooth color gains adjustments. */
+ 	double speed = 0.2;
++	/* Nothing to smooth at first: get to the right colours quickly. */
++	if (state.updates < 10)
++		speed = state.updates++ ? 0.5 : 1.0;
+ 	double ct = awbResult.colourTemperature;
+ 	ct = ct * speed + state.automatic.colourTemperature * (1 - speed);
+ 
+diff --git a/src/ipa/libipa/awb.h b/src/ipa/libipa/awb.h
+index 9952556..9136426 100644
+--- a/src/ipa/libipa/awb.h
++++ b/src/ipa/libipa/awb.h
+@@ -33,6 +33,7 @@ struct ActiveState {
+ 	Context automatic;
+ 
+ 	bool autoEnabled;
++	unsigned int updates;
+ };
+ 
+ struct FrameContext : public Context {
+@@ -59,7 +60,8 @@ public:
+ 	};
+ 
+ 	virtual ~AwbImplementation() = default;
+-	virtual int init(const ValueNode &tuningData) = 0;
++	virtual int init(const ValueNode &tuningData,
++			 const RGB<double> &moduleResponse) = 0;
+ 	virtual Result calculateAwb(const AwbStats &stats, unsigned int lux,
+ 				    std::array<double, 2> range) = 0;
+ 	virtual std::optional<RGB<double>>
+@@ -69,7 +71,7 @@ public:
+ class AwbAlgorithmBase
+ {
+ public:
+-	int init(const ValueNode &tuningData);
++	int init(const ValueNode &tuningData, const RGB<double> &moduleResponse);
+ 
+ 	int configure(awb::ActiveState &state);
+ 
+@@ -113,9 +115,10 @@ template<typename Q>
+ class AwbAlgorithm : public AwbAlgorithmBase
+ {
+ public:
+-	int init(const ValueNode &tuningData, ControlInfoMap::Map &controls)
++	int init(const ValueNode &tuningData, ControlInfoMap::Map &controls,
++		 const RGB<double> &moduleResponse = { { 1.0, 1.0, 1.0 } })
+ 	{
+-		int ret = AwbAlgorithmBase::init(tuningData);
++		int ret = AwbAlgorithmBase::init(tuningData, moduleResponse);
+ 		if (ret)
+ 			return ret;
+ 
+diff --git a/src/ipa/libipa/awb_bayes.cpp b/src/ipa/libipa/awb_bayes.cpp
+index 10e0596..3e67b78 100644
+--- a/src/ipa/libipa/awb_bayes.cpp
++++ b/src/ipa/libipa/awb_bayes.cpp
+@@ -140,7 +140,7 @@ void Interpolator<Pwl>::interpolate(const Pwl &a, const Pwl &b, Pwl &dest, doubl
+  * \brief How far to wander off CT curve towards "more green"
+  */
+ 
+-int AwbBayes::init(const ValueNode &tuningData)
++int AwbBayes::init(const ValueNode &tuningData, const RGB<double> &moduleResponse)
+ {
+ 	int ret = colourGainCurve_.readYaml(tuningData["colourGains"], "ct", "gains");
+ 	if (ret) {
+@@ -150,6 +150,14 @@ int AwbBayes::init(const ValueNode &tuningData)
+ 		return ret;
+ 	}
+ 
++	/* A camera that sees less of a colour needs more gain for it. */
++	std::map<unsigned int, Vector<double, 2>> curve = colourGainCurve_.data();
++	for (auto &[ct, g] : curve) {
++		g[0] /= moduleResponse.r();
++		g[1] /= moduleResponse.b();
++	}
++	colourGainCurve_.setData(std::move(curve));
++
+ 	ctR_.clear();
+ 	ctB_.clear();
+ 	for (const auto &[ct, g] : colourGainCurve_.data()) {
+diff --git a/src/ipa/libipa/awb_bayes.h b/src/ipa/libipa/awb_bayes.h
+index 04c18f5..1cd6063 100644
+--- a/src/ipa/libipa/awb_bayes.h
++++ b/src/ipa/libipa/awb_bayes.h
+@@ -27,7 +27,8 @@ class AwbBayes : public AwbImplementation
+ public:
+ 	AwbBayes() = default;
+ 
+-	int init(const ValueNode &tuningData) override;
++	int init(const ValueNode &tuningData,
++		 const RGB<double> &moduleResponse) override;
+ 	AwbImplementation::Result
+ 	calculateAwb(const AwbStats &stats, unsigned int lux,
+ 		     std::array<double, 2> range) override;
+diff --git a/src/ipa/libipa/awb_grey.cpp b/src/ipa/libipa/awb_grey.cpp
+index 9ca9b5a..ef37f85 100644
+--- a/src/ipa/libipa/awb_grey.cpp
++++ b/src/ipa/libipa/awb_grey.cpp
+@@ -34,6 +34,7 @@ namespace ipa {
+ /**
+  * \brief Initialize the algorithm with the given tuning data
+  * \param[in] tuningData The tuning data for the algorithm
++ * \param[in] moduleResponse Not used, grey world measures the colours itself
+  *
+  * Load the colour temperature curve from the tuning data. If there is no tuning
+  * data available, continue with a warning. Manual colour temperature will not
+@@ -41,7 +42,8 @@ namespace ipa {
+  *
+  * \return 0 on success, a negative error code otherwise
+  */
+-int AwbGrey::init(const ValueNode &tuningData)
++int AwbGrey::init(const ValueNode &tuningData,
++		  [[maybe_unused]] const RGB<double> &moduleResponse)
+ {
+ 	Interpolator<Vector<double, 2>> gains;
+ 	int ret = gains.readYaml(tuningData["colourGains"], "ct", "gains");
+diff --git a/src/ipa/libipa/awb_grey.h b/src/ipa/libipa/awb_grey.h
+index d1b0088..c01e71d 100644
+--- a/src/ipa/libipa/awb_grey.h
++++ b/src/ipa/libipa/awb_grey.h
+@@ -23,7 +23,8 @@ class AwbGrey : public AwbImplementation
+ public:
+ 	AwbGrey() = default;
+ 
+-	int init(const ValueNode &tuningData) override;
++	int init(const ValueNode &tuningData,
++		 const RGB<double> &moduleResponse) override;
+ 	AwbImplementation::Result
+ 	calculateAwb(const AwbStats &stats, unsigned int lux,
+ 		     std::array<double, 2> range) override;
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 359040e..43e5fb5 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -808,6 +808,42 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov5647", CameraSensorHelperOv5647)
+ 
++class CameraSensorHelperOv32b40 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperOv32b40()
++	{
++		/* From Linux: 64 at 10 bits */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 256 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("ov32b40", CameraSensorHelperOv32b40)
++
++class CameraSensorHelperOv50a : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperOv50a()
++	{
++		/* From Linux: 64 at 10 bits */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 256 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("ov50a", CameraSensorHelperOv50a)
++
++class CameraSensorHelperHi1336 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperHi1336()
++	{
++		/* From Linux: 64 at 10 bits */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 1, 16, 0, 16 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("hi1336", CameraSensorHelperHi1336)
++
+ class CameraSensorHelperOv5670 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/ipa/softisp/algorithms/adjust.cpp b/src/ipa/softisp/algorithms/adjust.cpp
+index 56e2cf0..42a1f0a 100644
+--- a/src/ipa/softisp/algorithms/adjust.cpp
++++ b/src/ipa/softisp/algorithms/adjust.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include "adjust.h"
+ 
++#include <algorithm>
++#include <cmath>
++
+ #include <libcamera/base/log.h>
+ #include <libcamera/base/utils.h>
+ 
+@@ -24,8 +27,18 @@ constexpr float kDefaultSaturation = 1.0f;
+ 
+ LOG_DEFINE_CATEGORY(IPASoftIspAdjust)
+ 
+-int Adjust::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
++int Adjust::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	toneCurve_ = tuningData["toneCurve"].get<std::vector<float>>().value_or(std::vector<float>{});
++	if (toneCurve_.size() == 1 ||
++	    std::any_of(toneCurve_.begin(), toneCurve_.end(),
++			[](float v) { return !(v >= 0.0f && v <= 1.0f); })) {
++		LOG(IPASoftIspAdjust, Error) << "Invalid toneCurve";
++		return -EINVAL;
++	}
++
++	saturation_ = tuningData["saturation"].get<float>();
++
+ 	context.ctrlMap[&controls::Gamma] =
+ 		ControlInfo(0.1f, 10.0f, kDefaultGamma);
+ 	context.ctrlMap[&controls::Contrast] =
+@@ -41,7 +54,8 @@ int Adjust::configure(IPAContext &context,
+ {
+ 	context.activeState.knobs.gamma = kDefaultGamma;
+ 	context.activeState.knobs.contrast = std::optional<float>();
+-	context.activeState.knobs.saturation = std::optional<float>();
++	context.activeState.knobs.saturation = saturation_;
++	toneGamma_.reset();
+ 
+ 	return 0;
+ }
+@@ -106,9 +120,43 @@ void Adjust::prepare(IPAContext &context,
+ 		frameContext.saturation = saturation;
+ 	}
+ 
+-	params->gamma = 1.0 / context.activeState.knobs.gamma;
++	params->gamma = 1.0f / context.activeState.knobs.gamma;
+ 	const float contrast = context.activeState.knobs.contrast.value_or(kDefaultContrast);
+ 	params->contrastExp = tan(std::clamp(contrast * M_PI_4, 0.0, M_PI_2 - 0.00001));
++
++	if (toneGamma_ != params->gamma || toneContrast_ != params->contrastExp)
++		updateTone(params);
++}
++
++void Adjust::updateTone(DebayerParams *params)
++{
++	constexpr unsigned int size = DebayerParams::kToneSize;
++	const bool useCurve = !toneCurve_.empty() && params->gamma == 1.0f / kDefaultGamma;
++
++	for (unsigned int i = 0; i < size; i++) {
++		float value = std::pow(i / (size - 1.0f), 2.0f);
++		if (value < 0.5f)
++			value = 0.5f * std::pow(value / 0.5f, params->contrastExp);
++		else
++			value = 1.0f - 0.5f * std::pow((1.0f - value) / 0.5f, params->contrastExp);
++
++		if (useCurve) {
++			const float at = value * (toneCurve_.size() - 1);
++			const size_t below = std::min<size_t>(at, toneCurve_.size() - 2);
++			const float part = at - below;
++			value = toneCurve_[below] * (1 - part) + toneCurve_[below + 1] * part;
++		} else {
++			value = std::pow(value, params->gamma);
++		}
++
++		const unsigned int quantized = std::lround(std::clamp(value, 0.0f, 1.0f) * 65535);
++		params->toneLut[i * 4] = quantized >> 8;
++		params->toneLut[i * 4 + 1] = quantized & 0xff;
++	}
++
++	params->toneLutVersion++;
++	toneGamma_ = params->gamma;
++	toneContrast_ = params->contrastExp;
+ }
+ 
+ void Adjust::process([[maybe_unused]] IPAContext &context,
+diff --git a/src/ipa/softisp/algorithms/adjust.h b/src/ipa/softisp/algorithms/adjust.h
+index 1acf7cd..c8cd913 100644
+--- a/src/ipa/softisp/algorithms/adjust.h
++++ b/src/ipa/softisp/algorithms/adjust.h
+@@ -7,6 +7,9 @@
+ 
+ #pragma once
+ 
++#include <optional>
++#include <vector>
++
+ #include "libcamera/internal/matrix.h"
+ 
+ #include <libipa/interpolator.h>
+@@ -43,6 +46,14 @@ public:
+ 
+ private:
+ 	void applySaturation(Matrix<float, 3, 3> &ccm, float saturation);
++	void updateTone(DebayerParams *params);
++
++	/* Measured tone curve at equal steps, used in place of the default gamma */
++	std::vector<float> toneCurve_;
++	std::optional<float> toneGamma_;
++	float toneContrast_ = 0.0f;
++	/* Used unless the app asks for another */
++	std::optional<float> saturation_;
+ };
+ 
+ } /* namespace ipa::softisp::algorithms */
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+new file mode 100644
+index 0000000..bab3931
+--- /dev/null
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -0,0 +1,522 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Contrast based continuous autofocus
++ *
++ * A scan starts where the lens is and climbs towards the sharper side, turning
++ * around if it gets worse. That way the picture does not blur more than it has
++ * to. The lens does not wait for the result of each step: the frames that show it
++ * come a little later.
++ *
++ * Sharpness is measured in cells, as things are at different distances. The scan
++ * goes on while much of the picture may get sharper still. FocusMap then tells
++ * which distance suits most of it. A few small steps around that follow, for the
++ * place where the things there are sharpest together. The lens then rests until enough cells
++ * change and the scene is still again. An app can start a scan of a part of
++ * the picture, a single cell, and keep the result.
++ */
++
++#include "af.h"
++
++#include <algorithm>
++#include <cmath>
++#include <sstream>
++
++#include <libcamera/base/log.h>
++
++#include "control_ids.h"
++
++namespace libcamera {
++
++namespace ipa::softisp::algorithms {
++
++LOG_DEFINE_CATEGORY(IPASoftIspAf)
++
++namespace {
++
++/* These counts are in statistics, which come once every four frames. */
++constexpr unsigned int kSettleCount = 3;
++constexpr unsigned int kChangedCount = 3;
++
++/* The lens moves once in this many frames. */
++constexpr uint32_t kStepFrames = 2;
++/* First frame that was taken entirely after a move */
++constexpr uint32_t kDelay = 3;
++constexpr int kSteps = 10;
++
++/* Look further while this share of the picture may get sharper. */
++constexpr double kOpen = 0.25;
++constexpr double kFloor = 10;
++/*
++ * Refocus when sharpness leaves a range around the reference. The range follows
++ * from the contrast of the last scan, as noise flattens it in dim light.
++ */
++constexpr double kMinChange = 1.3;
++constexpr double kMaxChange = 1.8;
++/* This share of the picture has to change. */
++constexpr double kChangedShare = 0.35;
++/* Refocus when brightness changes by this much... */
++constexpr double kBrightnessChange = 1.4;
++/* ...and sharpness differs by less than this between two measurements. */
++constexpr double kStill = 1.1;
++
++double ratio(double a, double b)
++{
++	return std::max(a, b) / std::max(std::min(a, b), 1e-9);
++}
++
++} /* namespace */
++
++int Af::init(IPAContext &context, const ValueNode &tuningData)
++{
++	context.ctrlMap[&controls::AfMode] = ControlInfo(controls::AfModeValues);
++	context.ctrlMap[&controls::AfTrigger] = ControlInfo(controls::AfTriggerValues);
++	context.ctrlMap[&controls::AfPause] = ControlInfo(controls::AfPauseValues);
++	/* In pixels of the output picture. The statistics use it as well. */
++	context.ctrlMap[&controls::AfWindows] =
++		ControlInfo(Rectangle{}, Rectangle(65535, 65535, 65535, 65535),
++			    std::span<const Rectangle, 1>{ { Rectangle{} } });
++
++	tuningMin_ = tuningData["min"].get<int32_t>(0);
++	tuningMax_ = tuningData["max"].get<int32_t>(0);
++	tuningRest_ = tuningData["rest"].get<int32_t>(-1);
++	/* Range of positions that look equally sharp with all pixels of the sensor */
++	tuningDepth_ = tuningData["depth"].get<int32_t>(0);
++	if (tuningDepth_ > 0)
++		context.ctrlMap[&controls::draft::FocusPosition] = ControlInfo(0, 65535, 0);
++
++	return 0;
++}
++
++int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
++{
++	state_ = State::Off;
++	mode_ = controls::AfModeContinuous;
++	locked_ = false;
++	paused_ = false;
++	wanted_ = -1;
++	manual_ = false;
++	resume_ = 0;
++	window_ = {};
++	good_ = -1;
++	context.activeState.af.position = -1;
++	context.activeState.af.first = false;
++
++	if (configInfo.lensMax <= configInfo.lensMin)
++		return 0;
++
++	context.activeState.af.first = true;
++
++	min_ = std::clamp(tuningMin_, configInfo.lensMin, configInfo.lensMax);
++	max_ = tuningMax_ > min_ ? std::min(tuningMax_, configInfo.lensMax)
++				 : configInfo.lensMax;
++	rest_ = min_ + (max_ - min_) / 5;
++	if (context.lensRange && tuningMax_ <= tuningMin_) {
++		const int32_t full = configInfo.lensMax + 1;
++		const int32_t far = (*context.lensRange)[0] * static_cast<int64_t>(full) / 65536;
++		const int32_t near = (*context.lensRange)[1] * static_cast<int64_t>(full) / 65536;
++		/* Heat and the way the phone is held shift the lens a little. */
++		const int32_t margin = (near - far) / 8;
++		min_ = std::max(far - margin, configInfo.lensMin);
++		max_ = std::min(near + margin, configInfo.lensMax);
++		/* About ten times as far away as the closest */
++		rest_ = far + (near - far) / 10;
++	}
++	if (tuningRest_ >= 0)
++		rest_ = std::clamp(tuningRest_, min_, max_);
++	step_ = std::max((max_ - min_) / kSteps, 1);
++
++	moves_.clear();
++
++	if (context.activeState.af.resume >= 0) {
++		const std::vector<int32_t> stack = context.activeState.af.stack;
++		finish(context, 0, context.activeState.af.resume, true);
++		context.activeState.af.stack = stack;
++		moves_.back().resting = context.activeState.af.resting;
++		return 0;
++	}
++
++	/* A usable distance for the first pictures while exposure settles */
++	move(context, 0, rest_);
++	state_ = State::Settle;
++	count_ = 0;
++	focused_ = false;
++
++	return 0;
++}
++
++void Af::move(IPAContext &context, uint32_t frame, int32_t position)
++{
++	position = std::clamp(position, min_, max_);
++	context.activeState.af.position = position;
++	lastMove_ = frame;
++	moves_.push_back({ frame, position, false });
++	if (moves_.size() > 16)
++		moves_.pop_front();
++}
++
++/* Where the lens was during a frame, if it was at rest */
++std::optional<int32_t> Af::positionOf(uint32_t frame) const
++{
++	for (auto it = moves_.rbegin(); it != moves_.rend(); it++) {
++		if (it->frame + kDelay <= frame || it->resting)
++			return it->position;
++		/* On its way there during this frame */
++		if (it->frame + kDelay - 1 == frame)
++			return {};
++	}
++	return {};
++}
++
++/*
++ * Independent of brightness: products of differences over squared mean. The
++ * coarse ones have half the noise, and in dim light the only edges.
++ *
++ * Several times the noise is added, so that the ratio of two readings means
++ * little when there is little to see.
++ */
++void Af::read(IPAContext &context, const SwIspStats *stats)
++{
++	const unsigned int cells = stats->focusCells_;
++
++	readings_.assign(cells, {});
++	coarse_.assign(cells, 0);
++	noise_.assign(cells, 0);
++	if (fineShare_.size() != cells)
++		fineShare_.assign(cells, 0.5);
++
++	mean_ = 0;
++	for (unsigned int i = 0; i < cells; i++) {
++		const SwIspStats::Focus &cell = stats->focus_[i];
++		if (!cell.samples)
++			continue;
++
++		const double samples = cell.samples;
++		const double mean = std::max(cell.sum / samples - context.activeState.blc.level, 1.0);
++		const double scale = 1000 / samples / (mean * mean);
++		const double fine = scale * cell.fine;
++		mean_ += mean / cells;
++		coarse_[i] = scale * cell.coarse / 4.0;
++		/* What chance makes of the coarse ones, twice as much of the fine ones */
++		noise_[i] = scale * cell.diff / std::sqrt(samples) / 2;
++		readings_[i].noise = noise_[i] * std::hypot(1.0, 2 * fineShare_[i]);
++		readings_[i].sharpness = std::max(coarse_[i] + fineShare_[i] * fine, 0.0) +
++					 kFloor * readings_[i].noise;
++	}
++}
++
++double Af::sharpness(const std::vector<double> &weights) const
++{
++	double sum = 0;
++	for (unsigned int i = 0; i < std::min(weights.size(), readings_.size()); i++)
++		sum += weights[i] * readings_[i].sharpness;
++	return sum;
++}
++
++/* How much of the picture is not as sharp as it was */
++double Af::changed() const
++{
++	double share = 0;
++	for (unsigned int i = 0; i < std::min(reference_.size(), readings_.size()); i++) {
++		if (ratio(readings_[i].sharpness, reference_[i]) > change_)
++			share += map_.weights()[i];
++	}
++	return share;
++}
++
++void Af::startScan(IPAContext &context, uint32_t frame)
++{
++	/* Fine detail has the sharper peak. Trust it as far as the noise allows. */
++	for (unsigned int i = 0; i < coarse_.size(); i++)
++		fineShare_[i] = std::clamp(coarse_[i] / std::max(noise_[i], 1e-9) / 100, 0.5, 4.0);
++
++	const bool one = readings_.size() == 1;
++	map_.reset(one ? 1 : SwIspStats::kFocusColumns, one ? 1 : SwIspStats::kFocusRows,
++		   min_, max_, step_);
++
++	state_ = State::Search;
++	origin_ = context.activeState.af.position;
++	/* The longer way is more likely the right one. */
++	direction_ = origin_ - min_ > max_ - origin_ ? -1 : 1;
++	focused_ = false;
++	move(context, frame, origin_ + direction_ * step_);
++}
++
++void Af::search(IPAContext &context, uint32_t frame)
++{
++	if (map_.empty() || frame < lastMove_ + kStepFrames)
++		return;
++
++	const int32_t position = context.activeState.af.position;
++	const int32_t end = direction_ > 0 ? max_ : min_;
++
++	if (map_.open(direction_) >= kOpen) {
++		if (position != end)
++			move(context, frame, position + direction_ * step_);
++		return;
++	}
++
++	/* The other side of where the scan started, if that looks promising */
++	const int32_t other = direction_ > 0 ? map_.first() : map_.last();
++	if (map_.open(-direction_) >= kOpen) {
++		direction_ = -direction_;
++		move(context, frame, other + direction_ * step_);
++		return;
++	}
++
++	FocusMap::Result result;
++	if (!map_.choose(result)) {
++		LOG(IPASoftIspAf, Info) << "Nothing to focus on";
++		change_ = kMinChange;
++		finish(context, frame, good_ >= 0 ? good_ : rest_, false);
++		return;
++	}
++
++	change_ = std::clamp(1 + (result.contrast - 1) * 0.6, kMinChange, kMaxChange);
++
++	/* Now in small steps around it, coming from where the lens is */
++	const int32_t centre = result.position;
++	const int32_t small = std::max(step_ / 3, 1);
++	const int32_t side = position > centre ? small : -small;
++	fineFrom_ = std::max(centre - small, min_);
++	fineTo_ = std::min(centre + small, max_);
++	extended_ = 0;
++	targets_ = { centre, centre - side };
++	state_ = State::Fine;
++	move(context, frame, centre + side);
++}
++
++void Af::fine(IPAContext &context, uint32_t frame)
++{
++	if (!targets_.empty()) {
++		if (frame >= lastMove_ + kStepFrames) {
++			move(context, frame, targets_.front());
++			targets_.pop_front();
++		}
++		return;
++	}
++
++	/* All of the last position has to be seen. */
++	if (frame < lastMove_ + kDelay + 1)
++		return;
++
++	const int32_t small = std::max(step_ / 3, 1);
++	const int32_t position = map_.refine(fineFrom_, fineTo_);
++
++	/* The peak may be beyond the last of them. */
++	if (extended_ < 3 && position <= fineFrom_ + small / 4 && fineFrom_ > min_) {
++		extended_++;
++		fineFrom_ = std::max(fineFrom_ - small, min_);
++		move(context, frame, fineFrom_);
++		return;
++	}
++	if (extended_ < 3 && position >= fineTo_ - small / 4 && fineTo_ < max_) {
++		extended_++;
++		fineTo_ = std::min(fineTo_ + small, max_);
++		move(context, frame, fineTo_);
++		return;
++	}
++
++	finish(context, frame, position, true);
++}
++
++void Af::finish(IPAContext &context, uint32_t frame, int32_t position, bool focused)
++{
++	context.activeState.af.first = false;
++	state_ = State::Hold;
++	count_ = 0;
++	reference_.clear();
++	focused_ = focused;
++	context.activeState.af.focus = position;
++	context.activeState.af.stack.clear();
++	if (focused && tuningDepth_ > 0)
++		context.activeState.af.stack = map_.others(position, tuningDepth_);
++	if (focused) {
++		good_ = position;
++		std::stringstream more;
++		for (int32_t other : context.activeState.af.stack)
++			more << ", also " << other;
++		LOG(IPASoftIspAf, Info) << "Focused at " << position << more.str();
++	}
++	move(context, frame, position);
++}
++
++void Af::prepare([[maybe_unused]] IPAContext &context, [[maybe_unused]] const uint32_t frame,
++		 [[maybe_unused]] IPAFrameContext &frameContext, DebayerParams *params)
++{
++	params->focusing = state_ == State::Search || state_ == State::Fine;
++}
++
++void Af::queueRequest([[maybe_unused]] IPAContext &context,
++		      [[maybe_unused]] const uint32_t frame,
++		      [[maybe_unused]] IPAFrameContext &frameContext,
++		      const ControlList &controls)
++{
++	if (state_ == State::Off)
++		return;
++
++	/* A scan under way ends first in either case, so that the lens is not left astray. */
++	const auto &pause = controls.get(controls::AfPause);
++	if (pause)
++		paused_ = *pause != controls::AfPauseResume;
++	if (paused_)
++		resume_ = kSettleCount;
++
++	const auto &position = controls.get(controls::draft::FocusPosition);
++	if (position) {
++		manual_ = true;
++		wanted_ = *position;
++	}
++
++	bool changed = false;
++
++	const auto &windows = controls.get(controls::AfWindows);
++	if (windows && !windows->empty() && (*windows)[0] != window_) {
++		window_ = (*windows)[0];
++		changed = true;
++	}
++
++	const auto &mode = controls.get(controls::AfMode);
++	if (mode && *mode != mode_) {
++		mode_ = *mode;
++		locked_ = false;
++		changed = true;
++	}
++
++	const auto &trigger = controls.get(controls::AfTrigger);
++	if (trigger && *trigger == controls::AfTriggerCancel) {
++		locked_ = false;
++		changed = true;
++	} else if (trigger && *trigger == controls::AfTriggerStart) {
++		locked_ = true;
++		/* Apps may choose a place before they change the mode */
++		if (mode_ == controls::AfModeAuto || !window_.isNull()) {
++			/* The next statistics may still be of the old window */
++			state_ = State::Settle;
++			count_ = kSettleCount - 2;
++			focused_ = false;
++		}
++	}
++
++	/* Sharpness of another window does not compare with the reference */
++	if (changed && state_ == State::Hold) {
++		reference_.clear();
++		count_ = 0;
++	}
++}
++
++void Af::process(IPAContext &context, const uint32_t frame,
++		 [[maybe_unused]] IPAFrameContext &frameContext,
++		 const SwIspStats *stats, ControlList &metadata)
++{
++	if (state_ == State::Off)
++		return;
++
++	metadata.set(controls::AfState,
++		     state_ != State::Hold ? controls::AfStateScanning
++		     : focused_ ? controls::AfStateFocused
++				: controls::AfStateFailed);
++
++	metadata.set(controls::draft::FocusStack,
++		     std::span<const int32_t>(context.activeState.af.stack));
++	if (const auto at = positionOf(frame))
++		metadata.set(controls::draft::FocusPosition, *at);
++
++	if (manual_) {
++		if (wanted_ >= 0 && wanted_ != context.activeState.af.position)
++			move(context, frame, wanted_);
++		return;
++	}
++
++	if (!stats->focusCells_)
++		return;
++
++	read(context, stats);
++	const std::optional<int32_t> position = positionOf(frame);
++
++	if (_LOG_CATEGORY(IPASoftIspAf)().severity() <= LogDebug) {
++		std::stringstream cells;
++		for (const auto &reading : readings_)
++			cells << " " << reading.sharpness << "/" << reading.noise;
++		LOG(IPASoftIspAf, Debug)
++			<< "state " << static_cast<int>(state_) << " frame " << frame
++			<< " to " << context.activeState.af.position
++			<< " at " << position.value_or(-1) << cells.str();
++	}
++
++	if (state_ == State::Search || state_ == State::Fine) {
++		/* Another area was asked for meanwhile. */
++		if (readings_.size() != map_.cells()) {
++			state_ = State::Settle;
++			count_ = 0;
++			return;
++		}
++		if (position)
++			map_.add(*position, readings_);
++		if (state_ == State::Search)
++			search(context, frame);
++		else
++			fine(context, frame);
++		return;
++	}
++
++	if (!stats->valid)
++		return;
++
++	switch (state_) {
++	case State::Settle:
++		if (++count_ >= kSettleCount)
++			startScan(context, frame);
++		break;
++
++	case State::Hold: {
++		if (locked_ || mode_ != controls::AfModeContinuous) {
++			reference_.clear();
++			count_ = 0;
++			break;
++		}
++
++		const double now = sharpness(map_.weights());
++
++		/* Exposure takes a moment to return to what it was. */
++		if (paused_ || resume_) {
++			if (!paused_)
++				resume_--;
++			count_ = 0;
++			previous_ = now;
++			break;
++		}
++
++		/* Take the reference once the lens has settled */
++		if (reference_.size() != readings_.size()) {
++			if (++count_ >= kSettleCount) {
++				for (const auto &reading : readings_)
++					reference_.push_back(reading.sharpness);
++				referenceMean_ = mean_;
++				count_ = 0;
++			}
++			previous_ = now;
++			break;
++		}
++
++		if (changed() > kChangedShare ||
++		    ratio(mean_, referenceMean_) > kBrightnessChange)
++			count_++;
++		else
++			count_ = 0;
++
++		if (count_ >= kChangedCount && ratio(now, previous_) < kStill)
++			startScan(context, frame);
++		previous_ = now;
++		break;
++	}
++
++	default:
++		break;
++	}
++}
++
++REGISTER_IPA_ALGORITHM(Af, "Af")
++
++} /* namespace ipa::softisp::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+new file mode 100644
+index 0000000..d7f7f37
+--- /dev/null
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -0,0 +1,123 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Contrast based continuous autofocus
++ */
++
++#pragma once
++
++#include <deque>
++#include <optional>
++#include <stdint.h>
++#include <vector>
++
++#include <libcamera/geometry.h>
++
++#include "algorithm.h"
++#include "focus_map.h"
++
++namespace libcamera {
++
++namespace ipa::softisp::algorithms {
++
++class Af : public Algorithm
++{
++public:
++	Af() = default;
++	~Af() = default;
++
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
++	void queueRequest(IPAContext &context, const uint32_t frame,
++			  IPAFrameContext &frameContext,
++			  const ControlList &controls) override;
++	void prepare(IPAContext &context, const uint32_t frame,
++		     IPAFrameContext &frameContext, DebayerParams *params) override;
++	void process(IPAContext &context, const uint32_t frame,
++		     IPAFrameContext &frameContext,
++		     const SwIspStats *stats,
++		     ControlList &metadata) override;
++
++private:
++	enum class State {
++		Off,
++		Settle,
++		Search,
++		Fine,
++		Hold,
++	};
++
++	struct Move {
++		uint32_t frame;
++		int32_t position;
++		/* The lens was there from the start. */
++		bool resting = false;
++	};
++
++	void startScan(IPAContext &context, uint32_t frame);
++	void read(IPAContext &context, const SwIspStats *stats);
++	double sharpness(const std::vector<double> &weights) const;
++	double changed() const;
++	void move(IPAContext &context, uint32_t frame, int32_t position);
++	std::optional<int32_t> positionOf(uint32_t frame) const;
++	void search(IPAContext &context, uint32_t frame);
++	void fine(IPAContext &context, uint32_t frame);
++	void finish(IPAContext &context, uint32_t frame, int32_t position, bool focused);
++
++	/* From the tuning file, in lens units. A max of 0 means the full range. */
++	int32_t tuningMin_ = 0;
++	int32_t tuningMax_ = 0;
++	int32_t tuningRest_ = -1;
++	int32_t tuningDepth_ = 0;
++
++	State state_ = State::Off;
++	int32_t mode_ = 0;
++	/* The app wants the lens to stay where it is */
++	bool locked_ = false;
++	/* No new scans of our own accord, and measurements until they start again */
++	bool paused_ = false;
++	/* Position that the application asked for, or -1, and whether it had one */
++	int32_t wanted_ = -1;
++	bool manual_ = false;
++	unsigned int resume_ = 0;
++	Rectangle window_;
++
++	int32_t min_ = 0;
++	int32_t max_ = 0;
++	int32_t rest_ = 0;
++	int32_t step_ = 0;
++
++	/* What the lens was told of late, oldest first */
++	std::deque<Move> moves_;
++	/* Sharpness at each position of this scan */
++	FocusMap map_;
++	int32_t origin_ = 0;
++	int32_t direction_ = 1;
++	uint32_t lastMove_ = 0;
++	/* The small steps still to do, and the range they cover */
++	std::deque<int32_t> targets_;
++	int32_t fineFrom_ = 0;
++	int32_t fineTo_ = 0;
++	unsigned int extended_ = 0;
++
++	/* The last one that was in focus, or -1 */
++	int32_t good_ = -1;
++
++	/* The last statistics, for each cell */
++	std::vector<FocusMap::Reading> readings_;
++	std::vector<double> coarse_;
++	std::vector<double> noise_;
++	double mean_ = 0;
++	/* How much fine detail counts */
++	std::vector<double> fineShare_;
++	/* Sharpness when the lens came to rest */
++	std::vector<double> reference_;
++	double referenceMean_ = 0;
++	double change_ = 0;
++	double previous_ = 0;
++	unsigned int count_ = 0;
++	bool focused_ = false;
++};
++
++} /* namespace ipa::softisp::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/agc.cpp b/src/ipa/softisp/algorithms/agc.cpp
+index ea234bc..46b09ef 100644
+--- a/src/ipa/softisp/algorithms/agc.cpp
++++ b/src/ipa/softisp/algorithms/agc.cpp
+@@ -22,8 +22,8 @@ namespace {
+ class AgcTraits : public AgcMeanLuminance::Traits
+ {
+ public:
+-	AgcTraits(const Histogram &yHist)
+-		: yHist_(yHist)
++	AgcTraits(const Histogram &yHist, double lensResponse)
++		: yHist_(yHist), lensResponse_(lensResponse)
+ 	{
+ 	}
+ 
+@@ -35,6 +35,9 @@ public:
+ 		 */
+ 		double sum = 0;
+ 
++		/* The histogram is from before lens shading correction. */
++		gain /= lensResponse_;
++
+ 		for (size_t i = 0; i < yHist_.bins(); i++)
+ 			sum += std::min<double>(yHist_.bins(), i * gain) * yHist_[i];
+ 
+@@ -43,12 +46,23 @@ public:
+ 
+ private:
+ 	const Histogram &yHist_;
++	const double lensResponse_;
+ };
+ 
+ } /* namespace */
+ 
+ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	for (const auto &entry : tuningData["sensitivities"].asList()) {
++		const auto size = entry["size"].get<Size>();
++		const auto factor = entry["factor"].get<double>();
++		if (!size || !factor || *factor <= 0) {
++			LOG(IPASoftIspExposure, Error) << "Invalid sensitivity";
++			return -EINVAL;
++		}
++		sensitivities_[*size] = *factor;
++	}
++
+ 	return agc_.init(tuningData, context.camHelper.get(), {
+ 		.sensorInfo = context.sensorInfo,
+ 		.sensorControls = context.sensorControls,
+@@ -58,6 +72,9 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ 
+ int Agc::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
++	const auto it = sensitivities_.find(context.sensorInfo.outputSize);
++	context.configuration.sensitivity = it != sensitivities_.end() ? it->second : 1.0;
++
+ 	return agc_.configure(context.configuration.agc, context.activeState.agc, {
+ 		.sensorInfo = context.sensorInfo,
+ 		.sensorControls = context.sensorControls,
+@@ -83,7 +100,20 @@ void Agc::process(IPAContext &context,
+ 		  const SwIspStats *stats,
+ 		  ControlList &metadata)
+ {
+-	if (stats->valid) {
++	if (context.activeState.af.first) {
++		using namespace std::literals::chrono_literals;
++		frameContext.agc.maxFrameDuration =
++			std::max(frameContext.agc.minFrameDuration,
++				 std::min<utils::Duration>(frameContext.agc.maxFrameDuration, 33334us));
++	}
++
++	bool hold = false;
++	if (stats->valid && context.activeState.holdExposure) {
++		context.activeState.holdExposure--;
++		hold = true;
++	}
++
++	if (stats->valid && !hold) {
+ 		/* \todo The histogram should come already adjusted. */
+ 		auto histogram = stats->yHistogram;
+ 
+@@ -95,7 +125,7 @@ void Agc::process(IPAContext &context,
+ 		Histogram yHist({ histogram.begin() + blackLevelHistIdx, histogram.end() });
+ 
+ 		agc_.process(context.configuration.agc, context.activeState.agc, frameContext.agc, {{
+-			.traits = AgcTraits(yHist),
++			.traits = AgcTraits(yHist, context.activeState.lensResponse.g()),
+ 			.yHist = yHist,
+ 			.exposure = frameContext.sensor.exposure,
+ 			.gain = frameContext.sensor.gain,
+diff --git a/src/ipa/softisp/algorithms/agc.h b/src/ipa/softisp/algorithms/agc.h
+index 10484cb..a9f4ebf 100644
+--- a/src/ipa/softisp/algorithms/agc.h
++++ b/src/ipa/softisp/algorithms/agc.h
+@@ -9,6 +9,10 @@
+ 
+ #include <libipa/agc.h>
+ 
++#include <map>
++
++#include <libcamera/geometry.h>
++
+ #include "algorithm.h"
+ 
+ namespace libcamera {
+@@ -35,6 +39,8 @@ public:
+ 
+ private:
+ 	AgcAlgorithm agc_;
++	/* By size of the sensor mode */
++	std::map<Size, double> sensitivities_;
+ };
+ 
+ } /* namespace ipa::softisp::algorithms */
+diff --git a/src/ipa/softisp/algorithms/awb.cpp b/src/ipa/softisp/algorithms/awb.cpp
+index fb9bcb0..55cc240 100644
+--- a/src/ipa/softisp/algorithms/awb.cpp
++++ b/src/ipa/softisp/algorithms/awb.cpp
+@@ -7,7 +7,10 @@
+ 
+ #include "awb.h"
+ 
++#include <algorithm>
+ #include <stdint.h>
++#include <utility>
++#include <vector>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -29,7 +32,14 @@ class SoftIspAwbStats final : public AwbStats
+ public:
+ 	SoftIspAwbStats() = default;
+ 
+-	SoftIspAwbStats(const RGB<double> &rgbMeans)
++	/* Red and blue of a zone in relation to its green */
++	struct Zone {
++		double rg;
++		double bg;
++	};
++
++	SoftIspAwbStats(const RGB<double> &rgbMeans, std::vector<Zone> zones)
++		: zones_(std::move(zones))
+ 	{
+ 		rgbMeans_ = rgbMeans;
+ 
+@@ -42,7 +52,22 @@ public:
+ 		/*
+ 		 * Compute the sum of the squared colour error (non-greyness) as
+ 		 * it appears in the log likelihood equation.
++		 *
++		 * A zone that is far from grey has a colour of its own, which
++		 * says nothing about the light: how far does not matter then.
+ 		 */
++		if (!zones_.empty()) {
++			constexpr double kCount = 20.0;
++			constexpr double kLimit = 0.03;
++			double sum = 0;
++			for (const Zone &zone : zones_) {
++				const double r = gains.r() * zone.rg - 1.0;
++				const double b = gains.b() * zone.bg - 1.0;
++				sum += std::min(r * r + b * b, kLimit);
++			}
++			return sum / zones_.size() * kCount;
++		}
++
+ 		double deltaR = gains.r() * rg_ - 1.0;
+ 		double deltaB = gains.b() * bg_ - 1.0;
+ 		double delta2 = deltaR * deltaR + deltaB * deltaB;
+@@ -68,6 +93,7 @@ private:
+ 	RGB<double> rgbMeans_;
+ 	double rg_;
+ 	double bg_;
++	std::vector<Zone> zones_;
+ };
+ 
+ /**
+@@ -75,7 +101,7 @@ private:
+  */
+ int Awb::init(IPAContext &context, const ValueNode &tuningData)
+ {
+-	return awbAlgo_.init(tuningData, context.ctrlMap);
++	return awbAlgo_.init(tuningData, context.ctrlMap, context.moduleResponse);
+ }
+ 
+ /**
+@@ -108,7 +134,19 @@ void Awb::prepare(IPAContext &context,
+ {
+ 	awbAlgo_.prepare(context.activeState.awb, frameContext.awb);
+ 
+-	params->gains = frameContext.awb.gains;
++	/*
++	 * In light too dim for the sensor's own limits, make up for the rest
++	 * here. The statistics are from before this, so the exposure control
++	 * does not see it. More than double shows mostly noise.
++	 */
++	constexpr double kMaxDigitalGain = 2.0;
++	double digitalGain = 1.0;
++	if (frameContext.agc.autoGainEnabled)
++		digitalGain = std::clamp(context.activeState.agc.automatic.digitalGain,
++					 1.0, kMaxDigitalGain);
++
++	frameContext.digitalGain = digitalGain;
++	params->gains = frameContext.awb.gains * digitalGain;
+ }
+ 
+ SoftIspAwbStats Awb::calculateRgbMeans(IPAContext &context,
+@@ -147,7 +185,31 @@ SoftIspAwbStats Awb::calculateRgbMeans(IPAContext &context,
+ 				   static_cast<double>(sum.g()) / nPixels,
+ 				   static_cast<double>(sum.b()) / nPixels } };
+ 
+-	return SoftIspAwbStats(rgbMeans);
++	/* Dark zones are noise, and in partly blown out ones colours are off. */
++	constexpr double kDarkest = 12.0;
++	const std::vector<RGB<double>> &response = context.activeState.zoneResponse;
++	std::vector<SoftIspAwbStats::Zone> zones;
++	for (unsigned int i = 0; i < stats->zones_.size(); i++) {
++		const SwIspStats::Zone &zone = stats->zones_[i];
++		if (!zone.samples || zone.samples * 4 < zone.all * 3)
++			continue;
++
++		/* These have 10 bits. */
++		RGB<double> mean{ { static_cast<double>(zone.sum[0]) / zone.samples - blackLevel * 4,
++				    static_cast<double>(zone.sum[1]) / zone.samples - blackLevel * 4,
++				    static_cast<double>(zone.sum[2]) / zone.samples - blackLevel * 4 } };
++		if (mean.g() < kDarkest)
++			continue;
++		if (!response.empty())
++			mean = mean / response[i];
++		zones.push_back({ std::max(mean.r(), 0.1) / mean.g(),
++				  std::max(mean.b(), 0.1) / mean.g() });
++	}
++	/* With few usable zones the mean of the picture is a better guess. */
++	if (zones.size() < stats->zones_.size() / 10)
++		zones.clear();
++
++	return SoftIspAwbStats(rgbMeans / context.activeState.lensResponse, std::move(zones));
+ }
+ 
+ /**
+@@ -161,6 +223,7 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 
+ 	awbAlgo_.process(context.activeState.awb, frameContext.awb, awbStats,
+ 			 kDefaultLux, metadata);
++	metadata.set(controls::DigitalGain, static_cast<float>(frameContext.digitalGain));
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Awb, "Awb")
+diff --git a/src/ipa/softisp/algorithms/blc.cpp b/src/ipa/softisp/algorithms/blc.cpp
+index c7714aa..66dffc0 100644
+--- a/src/ipa/softisp/algorithms/blc.cpp
++++ b/src/ipa/softisp/algorithms/blc.cpp
+@@ -34,6 +34,22 @@ int BlackLevel::init([[maybe_unused]] IPAContext &context,
+ 		 */
+ 		definedLevel_ = blackLevel.value() >> 8;
+ 	}
++
++	/*
++	 * A sensor that rearranges its pixels itself may get some colours a
++	 * little too low doing so, by the same amount at any brightness.
++	 */
++	for (const auto &entry : tuningData["corrections"].asList()) {
++		const auto size = entry["size"].get<Size>();
++		const auto offset = entry["offset"].get<std::vector<int16_t>>();
++		if (!size || !offset || offset->size() != 3) {
++			LOG(IPASoftIspBL, Error) << "Invalid black level correction";
++			return -EINVAL;
++		}
++		corrections_[*size] = RGB<double>{ {
++			(*offset)[0] / 65535.0, (*offset)[1] / 65535.0, (*offset)[2] / 65535.0 } };
++	}
++
+ 	return 0;
+ }
+ 
+@@ -56,6 +72,10 @@ int BlackLevel::configure(IPAContext &context,
+ 
+ 	context.activeState.blc.level =
+ 		context.configuration.black.level.value_or(16);
++
++	const auto it = corrections_.find(context.sensorInfo.outputSize);
++	correction_ = it != corrections_.end() ? it->second : RGB<double>(0.0);
++
+ 	return 0;
+ }
+ 
+@@ -65,7 +85,7 @@ void BlackLevel::prepare(IPAContext &context,
+ 			 DebayerParams *params)
+ {
+ 	/* Latch the blacklevel gain so GPUISP can apply. */
+-	params->blackLevel = RGB<double>(context.activeState.blc.level / 255.0f);
++	params->blackLevel = RGB<double>(context.activeState.blc.level / 255.0f) + correction_;
+ }
+ 
+ void BlackLevel::process(IPAContext &context,
+diff --git a/src/ipa/softisp/algorithms/blc.h b/src/ipa/softisp/algorithms/blc.h
+index 1d60292..61f61f1 100644
+--- a/src/ipa/softisp/algorithms/blc.h
++++ b/src/ipa/softisp/algorithms/blc.h
+@@ -7,9 +7,12 @@
+ 
+ #pragma once
+ 
++#include <map>
+ #include <optional>
+ #include <stdint.h>
+ 
++#include <libcamera/geometry.h>
++
+ #include "algorithm.h"
+ 
+ namespace libcamera {
+@@ -35,6 +38,9 @@ public:
+ 
+ private:
+ 	std::optional<uint8_t> definedLevel_;
++	/* By size of the sensor mode */
++	std::map<Size, RGB<double>> corrections_;
++	RGB<double> correction_{ { 0.0, 0.0, 0.0 } };
+ };
+ 
+ } /* namespace ipa::softisp::algorithms */
+diff --git a/src/ipa/softisp/algorithms/focus_map.cpp b/src/ipa/softisp/algorithms/focus_map.cpp
+new file mode 100644
+index 0000000..4df3a6d
+--- /dev/null
++++ b/src/ipa/softisp/algorithms/focus_map.cpp
+@@ -0,0 +1,289 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Sharpness of the parts of a picture over the lens position
++ *
++ * Things at different distances are sharp at different positions. The sum over
++ * the picture would hide that: strong edges in the background count more than a
++ * plain object in front of them, and two peaks close together look like one in
++ * between, where nothing is sharp. So each cell has its own curve and votes for
++ * its own peak. Votes for about the same position belong together, and the
++ * strongest group wins.
++ */
++
++#include "focus_map.h"
++
++#include <algorithm>
++#include <cmath>
++#include <stdlib.h>
++
++namespace libcamera {
++
++namespace ipa::softisp::algorithms {
++
++namespace {
++
++/* Below this ratio of best to worst there is nothing to focus on... */
++constexpr double kMinContrast = 1.04;
++/* ...nor when they differ by less than this many times the noise. */
++constexpr double kMinNoise = 7;
++/* The peak is behind after two readings below this share of the best... */
++constexpr double kWorse = 0.93;
++/* ...or one below this. */
++constexpr double kPastPeak = 0.8;
++/* A plain cell may belong to something that is still far out of focus. */
++constexpr double kPlainShare = 0.5;
++/* How much more the closest things count than the farthest */
++constexpr double kNearer = 0.4;
++
++} /* namespace */
++
++void FocusMap::reset(unsigned int columns, unsigned int rows, int32_t min, int32_t max,
++		     int32_t step)
++{
++	min_ = min;
++	max_ = max;
++	step_ = std::max(step, 1);
++	samples_.clear();
++
++	/* The middle counts most. */
++	weights_.clear();
++	double sum = 0;
++	for (unsigned int y = 0; y < rows; y++) {
++		for (unsigned int x = 0; x < columns; x++) {
++			const double dx = (x + 0.5) / columns * 2 - 1;
++			const double dy = (y + 0.5) / rows * 2 - 1;
++			weights_.push_back(std::exp(-(dx * dx + dy * dy) / 0.35));
++			sum += weights_.back();
++		}
++	}
++	for (double &weight : weights_)
++		weight /= sum;
++}
++
++void FocusMap::add(int32_t position, const std::vector<Reading> &readings)
++{
++	if (readings.size() != weights_.size())
++		return;
++
++	Sample &sample = samples_[position];
++	sample.sum.resize(readings.size());
++	for (unsigned int i = 0; i < readings.size(); i++) {
++		sample.sum[i].sharpness += readings[i].sharpness;
++		sample.sum[i].noise += readings[i].noise;
++	}
++	sample.count++;
++}
++
++FocusMap::Curve FocusMap::curve(int cell) const
++{
++	Curve curve;
++
++	for (const auto &[position, sample] : samples_) {
++		double y = 0, noise = 0;
++		for (unsigned int i = 0; i < weights_.size(); i++) {
++			if (cell >= 0 && i != static_cast<unsigned int>(cell))
++				continue;
++			const double weight = (cell >= 0 ? 1.0 : weights_[i]) / sample.count;
++			y += weight * sample.sum[i].sharpness;
++			noise += std::pow(weight * sample.sum[i].noise, 2);
++		}
++		curve.x.push_back(position);
++		curve.y.push_back(y);
++		curve.noise = std::max(curve.noise, std::sqrt(noise));
++	}
++
++	curve.best = std::max_element(curve.y.begin(), curve.y.end()) - curve.y.begin();
++	curve.worst = *std::min_element(curve.y.begin(), curve.y.end());
++	curve.clear = curve.top() > curve.worst * kMinContrast &&
++		      curve.top() - curve.worst > kMinNoise * curve.noise;
++	return curve;
++}
++
++/* The top of a parabola through the best position and the ones next to it */
++int32_t FocusMap::Curve::peak() const
++{
++	if (best == 0 || best + 1 == x.size())
++		return x[best];
++
++	const double a = x[best] - x[best - 1], b = x[best + 1] - x[best];
++	const double below = (y[best] - y[best - 1]) / a;
++	const double above = (y[best + 1] - y[best]) / b;
++	const double bend = (above - below) / (a + b);
++	if (bend >= 0)
++		return x[best];
++	const double middle = (x[best - 1] + x[best]) / 2.0 - below / (2 * bend);
++	return std::lround(std::clamp<double>(middle, x[best - 1], x[best + 1]));
++}
++
++/* Whether the peak may be past the last reading in a direction */
++bool FocusMap::rising(const Curve &curve, int direction) const
++{
++	const int size = curve.y.size();
++	unsigned int worse = 0;
++
++	for (int i = curve.best + direction; i >= 0 && i < size; i += direction) {
++		if (curve.y[i] < curve.top() * kPastPeak)
++			return false;
++		if (curve.y[i] < curve.top() * kWorse &&
++		    curve.top() - curve.y[i] > kMinNoise * curve.noise / 2)
++			worse++;
++	}
++	return worse < 2;
++}
++
++double FocusMap::open(int direction) const
++{
++	if (samples_.empty() || explored(direction > 0 ? max_ : min_))
++		return 0;
++
++	double share = 0;
++	bool any = false;
++	for (unsigned int i = 0; i < weights_.size(); i++) {
++		const Curve one = curve(i);
++		any |= one.clear;
++		if (!one.clear)
++			share += weights_[i] * kPlainShare;
++		else if (rising(one, direction))
++			share += weights_[i];
++	}
++	if (any)
++		return share;
++
++	/* Noise may hide in the sum what no cell shows alone. */
++	const Curve all = curve(-1);
++	return !all.clear || rising(all, direction) ? 1 : 0;
++}
++
++/* What each cell with a clear peak is in favour of */
++std::vector<FocusMap::Vote> FocusMap::votes() const
++{
++	std::vector<Vote> votes;
++
++	for (unsigned int i = 0; i < weights_.size(); i++) {
++		const Curve one = curve(i);
++		if (!one.clear)
++			continue;
++		const double position = one.peak();
++		const double nearness = (position - min_) / std::max(max_ - min_, 1);
++		/* A weak peak is a less certain one. */
++		const double sure = std::min((one.top() / one.worst - 1) / 0.3, 1.0);
++		votes.push_back({ position, weights_[i] * sure * (1 + kNearer * nearness), i });
++	}
++
++	return votes;
++}
++
++bool FocusMap::choose(Result &result) const
++{
++	if (samples_.empty())
++		return false;
++
++	const std::vector<Vote> all = votes();
++	double share = 0;
++	for (const Vote &vote : all)
++		share += weights_[vote.cell];
++
++	/* One small cell with a peak does not speak for the picture. */
++	const Curve whole = curve(-1);
++	if (all.empty() || (share < 0.1 && whole.clear)) {
++		result.position = whole.peak();
++		result.contrast = whole.top() / whole.worst;
++		return whole.clear;
++	}
++
++	double chosen = 0, strongest = 0;
++	for (const Vote &vote : all) {
++		double support = 0;
++		for (const Vote &other : all) {
++			const double distance = (other.position - vote.position) / step_;
++			support += other.weight * std::exp(-distance * distance);
++		}
++		if (support > strongest) {
++			strongest = support;
++			chosen = vote.position;
++		}
++	}
++
++	double position = 0, contrast = 0, total = 0;
++	for (const Vote &vote : all) {
++		if (std::abs(vote.position - chosen) > step_)
++			continue;
++		const Curve one = curve(vote.cell);
++		position += vote.weight * vote.position;
++		contrast += vote.weight * one.top() / one.worst;
++		total += vote.weight;
++	}
++	result.position = std::lround(position / total);
++	result.contrast = contrast / total;
++	return true;
++}
++
++/*
++ * All cells count alike, whatever the strength of their edges. The high power
++ * prefers a place where some things are really sharp to one where none is, while
++ * things at nearly the same distance still share the depth of field.
++ */
++int32_t FocusMap::refine(int32_t from, int32_t to) const
++{
++	Curve sum = curve(-1);
++	const std::vector<Vote> all = votes();
++	const auto within = [&](const Vote &vote) {
++		return vote.position >= from && vote.position <= to;
++	};
++
++	if (std::any_of(all.begin(), all.end(), within)) {
++		std::fill(sum.y.begin(), sum.y.end(), 0);
++		for (const Vote &vote : all) {
++			if (!within(vote))
++				continue;
++			const Curve one = curve(vote.cell);
++			for (unsigned int i = 0; i < sum.y.size(); i++)
++				sum.y[i] += vote.weight * std::pow(one.y[i] / one.top(), 4);
++		}
++	}
++
++	int best = -1;
++	for (unsigned int i = 0; i < sum.x.size(); i++) {
++		if (sum.x[i] >= from && sum.x[i] <= to && (best < 0 || sum.y[i] > sum.y[best]))
++			best = i;
++	}
++	if (best < 0)
++		return (from + to) / 2;
++
++	sum.best = best;
++	return std::clamp(sum.peak(), from, to);
++}
++
++/*
++ * The farthest and the closest things that matter, unless they are sharp in a
++ * picture from POSITION. Within DEPTH of each other, positions look the same.
++ */
++std::vector<int32_t> FocusMap::others(int32_t position, int32_t depth) const
++{
++	/* What each cell has to say, if it is clear enough */
++	constexpr double kSure = 1.2;
++	std::vector<int32_t> peaks;
++	for (unsigned int i = 0; i < weights_.size(); i++) {
++		const Curve one = curve(i);
++		if (one.clear && one.top() > one.worst * kSure)
++			peaks.push_back(one.peak());
++	}
++	if (peaks.size() < 2)
++		return {};
++
++	/* A single cell of many may be wrong. */
++	std::sort(peaks.begin(), peaks.end());
++	const unsigned int skip = peaks.size() >= 8 ? 1 : 0;
++	const int32_t far = peaks[skip], near = peaks[peaks.size() - 1 - skip];
++
++	std::vector<int32_t> others;
++	if (position - far > depth / 2)
++		others.push_back(std::max(far, position - 3 * depth));
++	if (near - position > depth / 2)
++		others.push_back(std::min(near, position + 3 * depth));
++	return others;
++}
++
++} /* namespace ipa::softisp::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/focus_map.h b/src/ipa/softisp/algorithms/focus_map.h
+new file mode 100644
+index 0000000..1b6d826
+--- /dev/null
++++ b/src/ipa/softisp/algorithms/focus_map.h
+@@ -0,0 +1,87 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Sharpness of the parts of a picture over the lens position
++ */
++
++#pragma once
++
++#include <map>
++#include <stdint.h>
++#include <vector>
++
++namespace libcamera {
++
++namespace ipa::softisp::algorithms {
++
++class FocusMap
++{
++public:
++	/* One measurement of a cell, independent of its brightness */
++	struct Reading {
++		double sharpness = 0;
++		double noise = 0;
++	};
++
++	struct Result {
++		int32_t position = 0;
++		/* Best over worst sharpness of the cells that were chosen */
++		double contrast = 1;
++	};
++
++	void reset(unsigned int columns, unsigned int rows, int32_t min, int32_t max,
++		   int32_t step);
++	void add(int32_t position, const std::vector<Reading> &readings);
++
++	/* Share of the picture that may be sharper still past this end */
++	double open(int direction) const;
++	/* The distance that suits most of the picture. False if nothing stands out. */
++	bool choose(Result &result) const;
++	/* Where the things within a range are sharpest together */
++	int32_t refine(int32_t from, int32_t to) const;
++	/* More positions for a picture that is sharp all over, if POSITION is not enough */
++	std::vector<int32_t> others(int32_t position, int32_t depth) const;
++
++	bool explored(int32_t position) const { return samples_.count(position); }
++	int32_t first() const { return samples_.begin()->first; }
++	int32_t last() const { return samples_.rbegin()->first; }
++	bool empty() const { return samples_.empty(); }
++	unsigned int cells() const { return weights_.size(); }
++	const std::vector<double> &weights() const { return weights_; }
++
++private:
++	struct Sample {
++		std::vector<Reading> sum;
++		unsigned int count = 0;
++	};
++	struct Vote {
++		double position;
++		double weight;
++		unsigned int cell;
++	};
++	struct Curve {
++		std::vector<int32_t> x;
++		std::vector<double> y;
++		unsigned int best = 0;
++		double worst = 0;
++		double noise = 0;
++		bool clear = false;
++
++		double top() const { return y[best]; }
++		int32_t peak() const;
++	};
++
++	/* The curve of one cell, or of all together for a negative number */
++	Curve curve(int cell) const;
++	std::vector<Vote> votes() const;
++	bool rising(const Curve &curve, int direction) const;
++
++	std::vector<double> weights_;
++	std::map<int32_t, Sample> samples_;
++	int32_t min_ = 0;
++	int32_t max_ = 0;
++	int32_t step_ = 1;
++};
++
++} /* namespace ipa::softisp::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/lsc.cpp b/src/ipa/softisp/algorithms/lsc.cpp
+index 308939f..0db1947 100644
+--- a/src/ipa/softisp/algorithms/lsc.cpp
++++ b/src/ipa/softisp/algorithms/lsc.cpp
+@@ -5,6 +5,10 @@
+ 
+ #include "lsc.h"
+ 
++#include <algorithm>
++#include <cmath>
++#include <utility>
++
+ #include <libcamera/base/log.h>
+ 
+ namespace libcamera {
+@@ -13,6 +17,11 @@ namespace ipa::softisp::algorithms {
+ 
+ LOG_DEFINE_CATEGORY(IPASoftIspLsc)
+ 
++static double gridPosition(unsigned int i)
++{
++	return static_cast<double>(i) / (DebayerParams::kLscGridSize - 1);
++}
++
+ int Lsc::init(IPAContext &context, const ValueNode &tuningData)
+ {
+ 	static constexpr unsigned int kGridSize = DebayerParams::kLscGridSize;
+@@ -36,12 +45,55 @@ int Lsc::init(IPAContext &context, const ValueNode &tuningData)
+ int Lsc::configure(IPAContext &context,
+ 		   [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
++	/*
++	 * The table covers the whole sensor. Modes that see less of it take the
++	 * centre, at full resolution or with whole numbers of pixels combined.
++	 */
++	const Size full = context.sensorInfo.activeArea.size();
++	const Size output = context.sensorInfo.outputSize;
++	coverage_ = { 1.0, 1.0 };
++	if (!output.isNull() && full.width >= output.width &&
++	    full.height >= output.height) {
++		const unsigned int binning = std::min(full.width / output.width,
++						      full.height / output.height);
++		coverage_ = { static_cast<double>(output.width) * binning / full.width,
++			      static_cast<double>(output.height) * binning / full.height };
++	}
++	lastAppliedCt_ = 0;
++
+ 	return lscAlgo_.configure(context.activeState.lsc,
+ 				  context.sensorInfo.analogCrop,
+ 				  gridPos_, gridPos_);
+ }
+ 
+-void Lsc::prepare([[maybe_unused]] IPAContext &context,
++/* The part of a table that the current sensor mode covers */
++std::vector<uint8_t> Lsc::sample(const std::vector<uint8_t> &table) const
++{
++	constexpr unsigned int gridSize = DebayerParams::kLscGridSize;
++	std::vector<uint8_t> result;
++	result.reserve(gridSize * gridSize);
++
++	auto position = [](unsigned int i, double coverage) {
++		const double at = (0.5 + (gridPosition(i) - 0.5) * coverage) * (gridSize - 1);
++		const unsigned int low = std::min<unsigned int>(at, gridSize - 2);
++		return std::pair{ low, at - low };
++	};
++
++	for (unsigned int j = 0; j < gridSize; j++) {
++		const auto [y, v] = position(j, coverage_[1]);
++		for (unsigned int i = 0; i < gridSize; i++) {
++			const auto [x, h] = position(i, coverage_[0]);
++			const uint8_t *t = &table[y * gridSize + x];
++			const double top = t[0] * (1 - h) + t[1] * h;
++			const double bottom = t[gridSize] * (1 - h) + t[gridSize + 1] * h;
++			result.push_back(std::lround(top * (1 - v) + bottom * v));
++		}
++	}
++
++	return result;
++}
++
++void Lsc::prepare(IPAContext &context,
+ 		  [[maybe_unused]] const uint32_t frame,
+ 		  IPAFrameContext &frameContext,
+ 		  DebayerParams *params)
+@@ -52,6 +104,8 @@ void Lsc::prepare([[maybe_unused]] IPAContext &context,
+ 	if (!frameContext.lsc.enabled) {
+ 		if (lastAppliedCt_ != 0) {
+ 			params->lscLut = DebayerParams::identityLscLut;
++			context.activeState.lensResponse = { { 1.0, 1.0, 1.0 } };
++			context.activeState.zoneResponse.clear();
+ 			params->lscLutVersion++;
+ 			lastAppliedCt_ = 0;
+ 
+@@ -66,9 +120,31 @@ void Lsc::prepare([[maybe_unused]] IPAContext &context,
+ 
+ 	const auto &set = lscAlgo_.interpolateComponents(ct);
+ 
+-	const auto &red = set.at("r");
+-	const auto &green = set.at("g");
+-	const auto &blue = set.at("b");
++	const auto red = sample(set.at("r"));
++	const auto green = sample(set.at("g"));
++	const auto blue = sample(set.at("b"));
++
++	auto response = [](const std::vector<uint8_t> &gains) {
++		double sum = 0;
++		for (uint8_t gain : gains)
++			sum += 64.0 / std::max<unsigned int>(gain, 1);
++		return sum / gains.size();
++	};
++	context.activeState.lensResponse = { { response(red), response(green), response(blue) } };
++
++	auto zoneResponse = [](const std::vector<uint8_t> &gains, unsigned int zone) {
++		constexpr unsigned int kGrid = DebayerParams::kLscGridSize;
++		const unsigned int column = zone % SwIspStats::kZoneColumns;
++		const unsigned int row = zone / SwIspStats::kZoneColumns;
++		const unsigned int x = (2 * column + 1) * (kGrid - 1) / (2 * SwIspStats::kZoneColumns);
++		const unsigned int y = (2 * row + 1) * (kGrid - 1) / (2 * SwIspStats::kZoneRows);
++		const uint8_t *g = &gains[y * kGrid + x];
++		return 4 * 64.0 / std::max(g[0] + g[1] + g[kGrid] + g[kGrid + 1], 1);
++	};
++	auto &zones = context.activeState.zoneResponse;
++	zones.resize(SwIspStats::kZoneColumns * SwIspStats::kZoneRows);
++	for (unsigned int i = 0; i < zones.size(); i++)
++		zones[i] = { { zoneResponse(red, i), zoneResponse(green, i), zoneResponse(blue, i) } };
+ 
+ 	DebayerParams::LscLookupTable &lut = params->lscLut;
+ 	constexpr unsigned int gridSize = DebayerParams::kLscGridSize;
+diff --git a/src/ipa/softisp/algorithms/lsc.h b/src/ipa/softisp/algorithms/lsc.h
+index 83ec5ae..1b13053 100644
+--- a/src/ipa/softisp/algorithms/lsc.h
++++ b/src/ipa/softisp/algorithms/lsc.h
+@@ -39,10 +39,14 @@ public:
+ 		     ControlList &metadata) override;
+ 
+ private:
++	std::vector<uint8_t> sample(const std::vector<uint8_t> &table) const;
++
+ 	LscAlgorithm<UQ<2, 6>> lscAlgo_;
+ 
+ 	std::vector<double> gridPos_;
+ 
++	/* Share of the sensor's width and height that the mode covers */
++	std::array<double, 2> coverage_ = { 1.0, 1.0 };
+ 	unsigned int lastAppliedCt_ = 0;
+ };
+ 
+diff --git a/src/ipa/softisp/algorithms/meson.build b/src/ipa/softisp/algorithms/meson.build
+index d98f4b1..7281ffc 100644
+--- a/src/ipa/softisp/algorithms/meson.build
++++ b/src/ipa/softisp/algorithms/meson.build
+@@ -2,9 +2,11 @@
+ 
+ softisp_ipa_algorithms = files([
+     'adjust.cpp',
++    'af.cpp',
+     'awb.cpp',
+     'agc.cpp',
+     'blc.cpp',
+     'ccm.cpp',
++    'focus_map.cpp',
+     'lsc.cpp',
+ ])
+diff --git a/src/ipa/softisp/ipa_context.h b/src/ipa/softisp/ipa_context.h
+index 1c5db17..60a9f97 100644
+--- a/src/ipa/softisp/ipa_context.h
++++ b/src/ipa/softisp/ipa_context.h
+@@ -11,6 +11,7 @@
+ #include <memory>
+ #include <optional>
+ #include <stdint.h>
++#include <vector>
+ 
+ #include <libcamera/controls.h>
+ 
+@@ -32,15 +33,41 @@ namespace ipa::softisp {
+ 
+ struct IPASessionConfiguration {
+ 	ipa::agc::Session agc;
++	/* How bright pictures of this sensor mode are, compared to the others */
++	double sensitivity = 1.0;
+ 	struct {
+ 		std::optional<uint8_t> level;
+ 	} black;
+ };
+ 
+ struct IPAActiveState {
++	/*
++	 * What the lens leaves of each colour on average over the picture.
++	 * Statistics are made before lens shading correction.
++	 */
++	RGB<double> lensResponse{ { 1.0, 1.0, 1.0 } };
++	/* The same for each zone of the statistics, if there is a correction */
++	std::vector<RGB<double>> zoneResponse;
++
++	struct {
++		int32_t position;
++		/* No focus yet since the start: short frames get there sooner. */
++		bool first = false;
++		/* Where it was in focus just before a change of the sensor mode, or -1 */
++		int32_t resume = -1;
++		/* The lens is there already */
++		bool resting = false;
++		/* The result of the last scan, or -1 */
++		int32_t focus = -1;
++		/* Positions at which other parts of the picture are in focus */
++		std::vector<int32_t> stack;
++	} af;
++
+ 	ipa::awb::ActiveState awb;
+ 	ipa::ccm::ActiveState ccm;
+ 	ipa::agc::ActiveState agc;
++	/* Pictures for which exposure stays after a change of the sensor mode */
++	unsigned int holdExposure = 0;
+ 
+ 	struct {
+ 		uint8_t level;
+@@ -73,6 +100,8 @@ struct IPAFrameContext : public FrameContext {
+ 	float gamma;
+ 	std::optional<float> contrast;
+ 	std::optional<float> saturation;
++	/* Applied when the picture is developed, on top of the sensor's */
++	double digitalGain = 1.0;
+ 	ipa::lsc::FrameContext lsc;
+ };
+ 
+@@ -84,6 +113,10 @@ struct IPAContext {
+ 
+ 	IPACameraSensorInfo sensorInfo;
+ 	ControlInfoMap sensorControls;
++	/* Lens positions for far and near, 65536 being the full travel */
++	std::optional<std::array<int32_t, 2>> lensRange;
++	/* How this camera sees colours, compared to the one that was tuned */
++	RGB<double> moduleResponse{ { 1.0, 1.0, 1.0 } };
+ 	std::unique_ptr<CameraSensorHelper> camHelper;
+ 	IPASessionConfiguration configuration;
+ 	IPAActiveState activeState;
+diff --git a/src/ipa/softisp/softisp.cpp b/src/ipa/softisp/softisp.cpp
+index a166176..167fc9b 100644
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
+@@ -5,6 +5,7 @@
+  * Software ISP Image Processing Algorithm module
+  */
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <stdint.h>
+ #include <sys/mman.h>
+@@ -57,12 +58,15 @@ public:
+ 		 const SharedFD &fdParams,
+ 		 const IPACameraSensorInfo &sensorInfo,
+ 		 const ControlInfoMap &sensorControls,
++		 const std::vector<float> &moduleResponse,
++		 const std::vector<int32_t> &lensRange,
+ 		 ControlInfoMap *ipaControls,
+ 		 bool *ccmEnabled,
+ 		 bool *lscEnabled,
+ 		 SizeRange *sizeLimits) override;
+ 	int configure(const IPAConfigInfo &configInfo,
+-		      ControlInfoMap *ipaControls) override;
++		      ControlInfoMap *ipaControls,
++		      ControlList *startControls) override;
+ 
+ 	int start() override;
+ 	void stop() override;
+@@ -83,6 +87,8 @@ private:
+ 
+ 	/* Local parameter storage */
+ 	struct IPAContext context_;
++	int32_t lensPosition_ = -1;
++	std::optional<std::chrono::steady_clock::time_point> lastStats_;
+ };
+ 
+ IPASoftIsp::~IPASoftIsp()
+@@ -98,6 +104,8 @@ int IPASoftIsp::init(const IPASettings &settings,
+ 		     const SharedFD &fdParams,
+ 		     const IPACameraSensorInfo &sensorInfo,
+ 		     const ControlInfoMap &sensorControls,
++		     const std::vector<float> &moduleResponse,
++		     const std::vector<int32_t> &lensRange,
+ 		     ControlInfoMap *ipaControls,
+ 		     bool *ccmEnabled,
+ 		     bool *lscEnabled,
+@@ -112,6 +120,10 @@ int IPASoftIsp::init(const IPASettings &settings,
+ 
+ 	context_.sensorInfo = sensorInfo;
+ 	context_.sensorControls = sensorControls;
++	if (lensRange.size() == 2)
++		context_.lensRange = { { lensRange[0], lensRange[1] } };
++	if (moduleResponse.size() == 3)
++		context_.moduleResponse = { { moduleResponse[0], moduleResponse[1], moduleResponse[2] } };
+ 
+ 	/* Load the tuning data file */
+ 	File file(settings.configurationFile);
+@@ -171,6 +183,8 @@ int IPASoftIsp::init(const IPASettings &settings,
+ 		params_->gains = { { 1.0, 1.0, 1.0 } };
+ 		params_->lscLutVersion = 0;
+ 		params_->lscLut = DebayerParams::identityLscLut;
++		params_->toneLutVersion = 0;
++		params_->focusing = false;
+ 		/* combinedMatrix is reset for each frame. */
+ 	}
+ 
+@@ -207,13 +221,31 @@ int IPASoftIsp::init(const IPASettings &settings,
+ 	return 0;
+ }
+ 
+-int IPASoftIsp::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls)
++int IPASoftIsp::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls,
++			  ControlList *startControls)
+ {
++	context_.sensorInfo = configInfo.sensorInfo;
+ 	context_.sensorControls = configInfo.sensorControls;
+ 
++	/*
++	 * A change of the sensor mode while the camera is in use takes far less
++	 * than this. Exposure, white balance and focus are still right then.
++	 */
++	constexpr auto kSameScene = std::chrono::milliseconds(800);
++	const bool resume = lastStats_ && std::chrono::steady_clock::now() - *lastStats_ < kSameScene;
++	const IPAActiveState previous = context_.activeState;
++	const IPASessionConfiguration previousConfiguration = context_.configuration;
++
+ 	/* Clear the IPA context before the streaming session. */
+ 	context_.configuration = {};
+ 	context_.activeState = {};
++	context_.activeState.af.position = -1;
++	if (resume && !previous.af.first) {
++		context_.activeState.af.resume = previous.af.focus;
++		context_.activeState.af.resting = previous.af.focus == previous.af.position;
++		context_.activeState.af.stack = previous.af.stack;
++	}
++	lensPosition_ = -1;
+ 	context_.frameContexts.clear();
+ 
+ 	for (const auto &algo : algorithms()) {
+@@ -222,6 +254,28 @@ int IPASoftIsp::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCo
+ 			return ret;
+ 	}
+ 
++	if (resume) {
++		context_.activeState.awb = previous.awb;
++
++		/* The pictures of a photo are merged, so they get the same exposure. */
++		constexpr unsigned int kHoldExposure = 8;
++		const auto &session = context_.configuration.agc;
++		auto &automatic = context_.activeState.agc.automatic;
++		automatic = previous.agc.automatic;
++		automatic.exposure = std::lround(automatic.exposure *
++						 (previousConfiguration.agc.lineDuration /
++						  session.lineDuration));
++		automatic.gain = std::clamp(automatic.gain * previousConfiguration.sensitivity /
++						    context_.configuration.sensitivity,
++					    session.minAnalogueGain, session.maxAnalogueGain);
++		context_.activeState.holdExposure = kHoldExposure;
++
++		/* From the first picture on, not some pictures later */
++		*startControls = ControlList(context_.sensorControls);
++		agc::prepareControls(*startControls, context_.camHelper.get(),
++				     automatic.exposure, automatic.gain);
++	}
++
+ 	*ipaControls = { ControlInfoMap::Map(context_.ctrlMap), controls::controls };
+ 
+ 	return 0;
+@@ -263,6 +317,9 @@ void IPASoftIsp::processStats(const uint32_t frame,
+ {
+ 	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
+ 
++	if (stats_->valid)
++		lastStats_ = std::chrono::steady_clock::now();
++
+ 	std::tie(frameContext.sensor.exposure, frameContext.sensor.gain) =
+ 		agc::extractControls(sensorControls, context_.camHelper.get());
+ 
+@@ -274,7 +331,22 @@ void IPASoftIsp::processStats(const uint32_t frame,
+ 	ControlList ctrls(context_.sensorControls);
+ 	agc::prepareControls(ctrls, context_.camHelper.get(),
+ 			     frameContext.agc.exposure, frameContext.agc.gain);
++
++	/* The frame rate, within the limits that the app has set */
++	const auto vblank = context_.sensorControls.find(V4L2_CID_VBLANK);
++	if (vblank != context_.sensorControls.end())
++		ctrls.set(V4L2_CID_VBLANK,
++			  std::clamp(static_cast<int32_t>(frameContext.agc.vblank),
++				     vblank->second.min().get<int32_t>(),
++				     vblank->second.max().get<int32_t>()));
++
+ 	setSensorControls.emit(ctrls);
++
++	int32_t position = context_.activeState.af.position;
++	if (position >= 0 && position != lensPosition_) {
++		lensPosition_ = position;
++		setLensPosition.emit(position);
++	}
+ }
+ 
+ std::string IPASoftIsp::logPrefix() const
+diff --git a/src/libcamera/base/thread.cpp b/src/libcamera/base/thread.cpp
+index b204355..3c04c95 100644
+--- a/src/libcamera/base/thread.cpp
++++ b/src/libcamera/base/thread.cpp
+@@ -462,7 +462,12 @@ void Thread::setThreadAffinityInternal()
+ 		return;
+ 
+ 	const cpu_set_t &cpuset = data_->cpuset_.value();
++#ifdef __ANDROID__
++	sched_setaffinity(pthread_gettid_np(thread_.native_handle()),
++			  sizeof(cpuset), &cpuset);
++#else
+ 	pthread_setaffinity_np(thread_.native_handle(), sizeof(cpuset), &cpuset);
++#endif
+ }
+ 
+ /**
+diff --git a/src/libcamera/camera_lens.cpp b/src/libcamera/camera_lens.cpp
+index ccc2a6a..1d69108 100644
+--- a/src/libcamera/camera_lens.cpp
++++ b/src/libcamera/camera_lens.cpp
+@@ -73,6 +73,8 @@ int CameraLens::init()
+ 		return ret;
+ 
+ 	model_ = subdev_->model();
++	/* An open lens may be a powered lens. Open it again when it is used. */
++	subdev_->close();
+ 	return 0;
+ }
+ 
+@@ -86,6 +88,12 @@ int CameraLens::init()
+  */
+ int CameraLens::setFocusPosition(int32_t position)
+ {
++	if (!subdev_->isOpen()) {
++		int ret = subdev_->open();
++		if (ret < 0)
++			return ret;
++	}
++
+ 	ControlList lensCtrls(subdev_->controls());
+ 	lensCtrls.set(V4L2_CID_FOCUS_ABSOLUTE, static_cast<int32_t>(position));
+ 
+@@ -95,6 +103,16 @@ int CameraLens::setFocusPosition(int32_t position)
+ 	return 0;
+ }
+ 
++/**
++ * \brief Close the lens device until the focal point is set again
++ *
++ * This lets the driver switch the lens off while the camera is not in use.
++ */
++void CameraLens::release()
++{
++	subdev_->close();
++}
++
+ int CameraLens::validateLensDriver()
+ {
+ 	int ret = 0;
+diff --git a/src/libcamera/control_ids_draft.yaml b/src/libcamera/control_ids_draft.yaml
+index c726759..a5b228c 100644
+--- a/src/libcamera/control_ids_draft.yaml
++++ b/src/libcamera/control_ids_draft.yaml
+@@ -294,4 +294,23 @@ controls:
+         Currently identical to ANDROID_STATISTICS_FACE_IDS.
+       size: [n]
+ 
++  - FocusPosition:
++      type: int32_t
++      direction: inout
++      description: |
++        In a request, move the lens to this position, in the units of its driver,
++        and leave it there until the camera is configured again.
++
++        In metadata, where the lens was during the frame. It is not reported for
++        frames during which the lens moved.
++
++  - FocusStack:
++      type: int32_t
++      direction: out
++      description: |
++        Lens positions, besides the present one, at which other parts of the
++        picture are in focus. Pictures from these can be joined into one that is
++        sharp all over. Empty if the present position suits the whole picture.
++      size: [n]
++
+ ...
+diff --git a/src/libcamera/egl.cpp b/src/libcamera/egl.cpp
+index ff9e54a..53fb52a 100644
+--- a/src/libcamera/egl.cpp
++++ b/src/libcamera/egl.cpp
+@@ -22,6 +22,12 @@
+ 
+ #include <GLES3/gl32.h>
+ 
++#ifdef __ANDROID__
++#include <android/hardware_buffer.h>
++#include <atomic>
++#include <dlfcn.h>
++#endif
++
+ namespace libcamera {
+ 
+ LOG_DEFINE_CATEGORY(eGL)
+@@ -159,6 +165,80 @@ void eGL::activateBindTexture(eGLImage &eglImage)
+ 	glBindTexture(GL_TEXTURE_2D, eglImage.texture_);
+ }
+ 
++#ifdef __ANDROID__
++/*
++ * Android's drivers only take buffers from its own allocator. Describe the
++ * dma-buf the way minigbm would.
++ */
++static AHardwareBuffer *wrapDmaBuf(const eGLImage &image, int fd, bool output)
++{
++	/* The layout of cros_gralloc_handle in minigbm. */
++	struct {
++		int32_t version, numFds, numInts;
++		int32_t fds[5];
++		uint32_t strides[4], offsets[4], sizes[4];
++		uint32_t id, width, height, format, tiling;
++		uint64_t modifier, useFlags;
++		uint32_t magic, pixelStride;
++		int32_t droidFormat;
++		int64_t usage;
++		uint32_t numPlanes;
++		uint64_t reservedSize, totalSize;
++	} __attribute__((packed)) handle = {};
++	using CreateFromHandle = int (*)(const AHardwareBuffer_Desc *, const void *,
++					 int32_t, AHardwareBuffer **);
++	static const auto createFromHandle = reinterpret_cast<CreateFromHandle>(
++		dlsym(RTLD_DEFAULT, "AHardwareBuffer_createFromHandle"));
++	static std::atomic<uint32_t> id = 0;
++	constexpr int32_t kClone = 3;
++	constexpr uint64_t kUseRendering = 1 << 2, kUseLinear = 1 << 4, kUseTexturing = 1 << 5;
++
++	if (!createFromHandle)
++		return nullptr;
++
++	AHardwareBuffer_Desc desc = {};
++	desc.width = image.width_;
++	desc.height = image.height_;
++	desc.layers = 1;
++	desc.format = image.format_ == GL_RGBA ? AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM
++					       : AHARDWAREBUFFER_FORMAT_R8_UNORM;
++	desc.usage = output ? AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
++				      AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
++			    : AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
++	desc.stride = image.format_ == GL_RGBA ? image.stride_ / 4 : image.stride_;
++
++	handle.version = 12;
++	handle.numFds = 1;
++	handle.numInts = (sizeof(handle) - handle.version) / 4 - handle.numFds;
++	handle.fds[0] = fd;
++	for (unsigned int i = 1; i < 5; i++)
++		handle.fds[i] = -1;
++	handle.strides[0] = image.stride_;
++	handle.sizes[0] = image.framesize_;
++	/* Far from the numbers that the allocator hands out. */
++	handle.id = 0xca000000 + id++;
++	handle.width = image.width_;
++	handle.height = image.height_;
++	handle.format = image.format_ == GL_RGBA ? DRM_FORMAT_ABGR8888 : DRM_FORMAT_R8;
++	handle.useFlags = kUseLinear | kUseTexturing | (output ? kUseRendering : 0);
++	handle.magic = 0xABCDDCBA;
++	handle.pixelStride = desc.stride;
++	handle.droidFormat = desc.format;
++	handle.usage = desc.usage;
++	handle.numPlanes = 1;
++	handle.totalSize = image.framesize_;
++
++	AHardwareBuffer *buffer = nullptr;
++	int ret = createFromHandle(&desc, &handle, kClone, &buffer);
++	if (ret) {
++		LOG(eGL, Error) << "Failed to wrap a dma-buf: " << ret;
++		return nullptr;
++	}
++
++	return buffer;
++}
++#endif
++
+ /**
+  * \brief Create a DMA-BUF backed 2D texture
+  * \param[in,out] eglImage EGL image to associate with the DMA-BUF
+@@ -173,8 +253,22 @@ void eGL::activateBindTexture(eGLImage &eglImage)
+  */
+ int eGL::createDMABufTexture2D(eGLImage &eglImage, int fd, bool output)
+ {
+-	EGLint drm_format;
+ 	int ret = 0;
++#ifdef __ANDROID__
++	EGLImageKHR image = EGL_NO_IMAGE_KHR;
++
++	assertThread();
++
++	AHardwareBuffer *buffer = wrapDmaBuf(eglImage, fd, output);
++	if (buffer) {
++		image = vtable_.eglCreateImageKHR(display_, EGL_NO_CONTEXT,
++						  EGL_NATIVE_BUFFER_ANDROID,
++						  eglGetNativeClientBufferANDROID(buffer),
++						  nullptr);
++		AHardwareBuffer_release(buffer);
++	}
++#else
++	EGLint drm_format;
+ 
+ 	assertThread();
+ 
+@@ -212,6 +306,8 @@ int eGL::createDMABufTexture2D(eGLImage &eglImage, int fd, bool output)
+ 						      EGL_LINUX_DMA_BUF_EXT,
+ 						      NULL, image_attrs);
+ 
++#endif
++
+ 	if (image == EGL_NO_IMAGE_KHR) {
+ 		LOG(eGL, Debug) << "eglCreateImageKHR fail";
+ 		eglImage.dmabuf_import_failed_ = true;
+@@ -315,9 +411,13 @@ EGLDisplay eGL::probeDisplay()
+ {
+ 	EGLDisplay display;
+ 
++#ifdef __ANDROID__
++	display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++#else
+ 	display = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
+ 					EGL_DEFAULT_DISPLAY,
+ 					nullptr);
++#endif
+ 
+ 	if (display == EGL_NO_DISPLAY) {
+ 		LOG(eGL, Info) << "Unable to get EGL display";
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 35e0664..f55eb23 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -34,6 +34,7 @@
+ #include <libcamera/stream.h>
+ 
+ #include "libcamera/internal/camera.h"
++#include "libcamera/internal/camera_lens.h"
+ #include "libcamera/internal/camera_manager.h"
+ #include "libcamera/internal/camera_sensor.h"
+ #include "libcamera/internal/camera_sensor_properties.h"
+@@ -41,6 +42,7 @@
+ #include "libcamera/internal/delayed_controls.h"
+ #include "libcamera/internal/device_enumerator.h"
+ #include "libcamera/internal/formats.h"
++#include "libcamera/internal/framebuffer.h"
+ #include "libcamera/internal/global_configuration.h"
+ #include "libcamera/internal/media_device.h"
+ #include "libcamera/internal/pipeline_handler.h"
+@@ -375,6 +377,7 @@ private:
+ 	void ispStatsReady(uint32_t frame, uint32_t bufferId);
+ 	void metadataReady(uint32_t frame, const ControlList &metadata);
+ 	void setSensorControls(const ControlList &sensorControls);
++	void setLensPosition(int32_t position);
+ };
+ 
+ class SimpleCameraConfiguration : public CameraConfiguration
+@@ -423,6 +426,7 @@ public:
+ 
+ 	int start(Camera *camera, const ControlList *controls) override;
+ 	void stopDevice(Camera *camera) override;
++	void releaseDevice(Camera *camera) override;
+ 
+ 	bool match(DeviceEnumerator *enumerator) override;
+ 
+@@ -573,6 +577,9 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
+ 		{ V4L2_CID_ANALOGUE_GAIN, { delays.gainDelay, false } },
+ 		{ V4L2_CID_EXPOSURE, { delays.exposureDelay, false } },
+ 	};
++	/* First, as it sets the limit of the exposure. */
++	if (sensor_->controls().find(V4L2_CID_VBLANK) != sensor_->controls().end())
++		params[V4L2_CID_VBLANK] = { delays.vblankDelay, true };
+ 	delayedCtrls_ = std::make_unique<DelayedControls>(sensor_->device(), params);
+ 
+ 	LOG(SimplePipeline, Debug)
+@@ -629,6 +636,7 @@ int SimpleCameraData::init()
+ 			swIsp_->ispStatsReady.connect(this, &SimpleCameraData::ispStatsReady);
+ 			swIsp_->metadataReady.connect(this, &SimpleCameraData::metadataReady);
+ 			swIsp_->setSensorControls.connect(this, &SimpleCameraData::setSensorControls);
++			swIsp_->setLensPosition.connect(this, &SimpleCameraData::setLensPosition);
+ 		}
+ 	}
+ 
+@@ -911,8 +919,11 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 			return;
+ 
+ 		const RequestOutputs &outputs = conversionQueue_.front();
+-		for (auto &[stream, buf] : outputs.outputs)
++		for (auto &[stream, buf] : outputs.outputs) {
++			/* There is no picture, so the request must not succeed. */
++			buf->_d()->cancel();
+ 			pipe->completeBuffer(outputs.request, buf);
++		}
+ 		SimpleFrameInfo *info = frameInfo_.find(outputs.request->sequence());
+ 		if (info)
+ 			info->metadataRequired = false;
+@@ -1063,6 +1074,14 @@ void SimpleCameraData::setSensorControls(const ControlList &sensorControls)
+ 	}
+ }
+ 
++void SimpleCameraData::setLensPosition(int32_t position)
++{
++	CameraLens *lens = sensor_->focusLens();
++
++	if (lens)
++		lens->setFocusPosition(position);
++}
++
+ /* Retrieve all source pads connected to a sink pad through active routes. */
+ std::vector<const MediaPad *> SimpleCameraData::routedSourcePads(MediaPad *sink)
+ {
+@@ -1651,7 +1670,20 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 		return data->converter_->configure(inputCfg, outputCfgs);
+ 	} else {
+ 		ipa::softisp::IPAConfigInfo configInfo;
++		ret = data->sensor_->sensorInfo(&configInfo.sensorInfo);
++		if (ret)
++			return ret;
+ 		configInfo.sensorControls = data->sensor_->controls();
++		configInfo.lensMin = 0;
++		configInfo.lensMax = 0;
++		if (CameraLens *lens = data->sensor_->focusLens()) {
++			const ControlInfoMap &lensControls = lens->controls();
++			auto it = lensControls.find(V4L2_CID_FOCUS_ABSOLUTE);
++			if (it != lensControls.end()) {
++				configInfo.lensMin = it->second.min().get<int32_t>();
++				configInfo.lensMax = it->second.max().get<int32_t>();
++			}
++		}
+ 		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo, &data->controlInfo_);
+ 	}
+ }
+@@ -1711,6 +1743,11 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 
+ 	video->bufferReady.connect(data, &SimpleCameraData::imageBufferReady);
+ 
++	if (data->swIsp_ && !data->swIsp_->startControls().empty()) {
++		ControlList startControls(data->swIsp_->startControls());
++		data->sensor_->setControls(&startControls);
++	}
++
+ 	data->delayedCtrls_->reset();
+ 	if (frameStartEmitter) {
+ 		ret = frameStartEmitter->setFrameStartEnabled(true);
+@@ -1750,6 +1787,14 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 	return 0;
+ }
+ 
++void SimplePipelineHandler::releaseDevice(Camera *camera)
++{
++	SimpleCameraData *data = cameraData(camera);
++
++	if (CameraLens *lens = data->sensor_->focusLens())
++		lens->release();
++}
++
+ void SimplePipelineHandler::stopDevice(Camera *camera)
+ {
+ 	SimpleCameraData *data = cameraData(camera);
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index b9db053..e2e8209 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -48,10 +48,12 @@ precision highp float;
+ #define BPP		1.25
+ #define THRESHOLD_L	0.14
+ #define THRESHOLD_H	0.64
++#define LOST_BITS	(0.375 / 255.0)
+ #elif defined(RAW12P)
+ #define BPP		1.5
+ #define THRESHOLD_L	0.27
+ #define THRESHOLD_H	0.27
++#define LOST_BITS	(0.46875 / 255.0)
+ #else
+ #error Invalid raw format
+ #endif
+@@ -68,8 +70,7 @@ uniform sampler2D tex_y;
+ uniform vec3 awb;
+ uniform mat3 ccm;
+ uniform vec3 blacklevel;
+-uniform float gamma;
+-uniform float contrastExp;
++uniform sampler2D tone_tex;
+ 
+ #if defined(APPLY_LSC)
+ uniform sampler2D lsc_tex;
+@@ -95,13 +96,11 @@ float quad_fetch(vec2 pixel)
+ }
+ #endif
+ 
+-float apply_contrast(float value)
++/* Contrast and gamma, or a tone curve. See DebayerParams::toneLut. */
++float apply_tone(float value)
+ {
+-	// Apply simple S-curve
+-	if (value < 0.5)
+-		return 0.5 * pow(value / 0.5, contrastExp);
+-	else
+-		return 1.0 - 0.5 * pow((1.0 - value) / 0.5, contrastExp);
++	vec2 parts = texture2D(tone_tex, vec2((sqrt(value) * 255.0 + 0.5) / 256.0, 0.5)).rg;
++	return (parts.r * 256.0 + parts.g) * 255.0 / 65535.0;
+ }
+ 
+ void main(void)
+@@ -279,7 +278,12 @@ void main(void)
+ 	 * \todo: Black level normalising, AWB and digital gain could be
+ 	 * reworked into a single multiplication.
+ 	 */
+-	rgb = (rgb - blacklevel) / (1.0 - blacklevel);
++	/*
++	 * Only the upper 8 bits of each pixel are read. Add what the others are
++	 * worth on average. Without it, dark areas lose the colours with a high
++	 * gain: blue under warm light, most of all in the corners of a lens.
++	 */
++	rgb = (rgb + LOST_BITS - blacklevel) / (1.0 - blacklevel);
+ 
+ #if defined(APPLY_LSC)
+         /* Multiple by 4.0 for UQ<2, 6> -> float conversion:
+@@ -295,17 +299,11 @@ void main(void)
+ 	/* Colour Correction Matrix */
+ 	rgb = ccm * rgb;
+ 
+-	/*
+-	 * Contrast
+-	 * contrastExp 0..2 contrast to 0..infinity; avoid actual infinity at tan(pi/2)
+-	 */
++	/* Apply the tone curve after colour correction */
+ 	rgb = clamp(rgb, 0.0, 1.0);
+-	rgb.r = apply_contrast(rgb.r);
+-	rgb.g = apply_contrast(rgb.g);
+-	rgb.b = apply_contrast(rgb.b);
+-
+-	/* Apply gamma after colour correction */
+-	rgb = pow(rgb, vec3(gamma));
++	rgb.r = apply_tone(rgb.r);
++	rgb.g = apply_tone(rgb.g);
++	rgb.b = apply_tone(rgb.b);
+ 
+ #if defined (SWAP_BLUE)
+ 	gl_FragColor = vec4(rgb.bgr, 1.0);
+diff --git a/src/libcamera/shaders/bayer_unpacked.frag b/src/libcamera/shaders/bayer_unpacked.frag
+index be2f89d..3446f1e 100644
+--- a/src/libcamera/shaders/bayer_unpacked.frag
++++ b/src/libcamera/shaders/bayer_unpacked.frag
+@@ -27,20 +27,17 @@ varying vec4            xCoord;
+ uniform vec3            awb;
+ uniform mat3            ccm;
+ uniform vec3            blacklevel;
+-uniform float           gamma;
+-uniform float           contrastExp;
++uniform sampler2D       tone_tex;
+ 
+ #if defined(APPLY_LSC)
+ uniform sampler2D lsc_tex;
+ #endif
+ 
+-float apply_contrast(float value)
++/* Contrast and gamma, or a tone curve. See DebayerParams::toneLut. */
++float apply_tone(float value)
+ {
+-    // Apply simple S-curve
+-    if (value < 0.5)
+-        return 0.5 * pow(value / 0.5, contrastExp);
+-    else
+-        return 1.0 - 0.5 * pow((1.0 - value) / 0.5, contrastExp);
++    vec2 parts = texture2D(tone_tex, vec2((sqrt(value) * 255.0 + 0.5) / 256.0, 0.5)).rg;
++    return (parts.r * 256.0 + parts.g) * 255.0 / 65535.0;
+ }
+ 
+ void main(void) {
+@@ -150,16 +147,11 @@ void main(void) {
+     /* Colour Correction Matrix */
+     rgb = ccm * rgb;
+ 
+-    /*
+-     * Contrast
+-     */
++    /* Apply the tone curve after colour correction */
+     rgb = clamp(rgb, 0.0, 1.0);
+-    rgb.r = apply_contrast(rgb.r);
+-    rgb.g = apply_contrast(rgb.g);
+-    rgb.b = apply_contrast(rgb.b);
+-
+-    /* Apply gamma after colour correction */
+-    rgb = pow(rgb, vec3(gamma));
++    rgb.r = apply_tone(rgb.r);
++    rgb.g = apply_tone(rgb.g);
++    rgb.b = apply_tone(rgb.b);
+ 
+ #if defined (SWAP_BLUE)
+     gl_FragColor = vec4(rgb.bgr, 1.0);
+diff --git a/src/libcamera/software_isp/debayer.h b/src/libcamera/software_isp/debayer.h
+index f0ebdf5..1e1bc0b 100644
+--- a/src/libcamera/software_isp/debayer.h
++++ b/src/libcamera/software_isp/debayer.h
+@@ -56,6 +56,7 @@ public:
+ 	virtual SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) = 0;
+ 
+ 	virtual const SharedFD &getStatsFD() = 0;
++	virtual void setFocusWindow(const Rectangle &window) = 0;
+ 
+ 	unsigned int frameSize() { return outputConfig_.frameSize; }
+ 
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index ae57089..e71b1a3 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -48,6 +48,7 @@ public:
+ 	void stop() override;
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) override;
+ 	const SharedFD &getStatsFD() override { return stats_->getStatsFD(); }
++	void setFocusWindow(const Rectangle &window) override { stats_->setFocusWindow(window); }
+ 
+ private:
+ 	friend class DebayerCpuThread;
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index df0d9c9..31f9e88 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -109,8 +109,7 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 	awbUniformDataIn_ = glGetUniformLocation(programId_, "awb");
+ 	ccmUniformDataIn_ = glGetUniformLocation(programId_, "ccm");
+ 	blackLevelUniformDataIn_ = glGetUniformLocation(programId_, "blacklevel");
+-	gammaUniformDataIn_ = glGetUniformLocation(programId_, "gamma");
+-	contrastExpUniformDataIn_ = glGetUniformLocation(programId_, "contrastExp");
++	textureUniformTone_ = glGetUniformLocation(programId_, "tone_tex");
+ 
+ 	textureUniformStep_ = glGetUniformLocation(programId_, "tex_step");
+ 	textureUniformSize_ = glGetUniformLocation(programId_, "tex_size");
+@@ -125,8 +124,7 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 			    << " awb " << awbUniformDataIn_
+ 			    << " ccm " << ccmUniformDataIn_
+ 			    << " blacklevel " << blackLevelUniformDataIn_
+-			    << " gamma " << gammaUniformDataIn_
+-			    << " contrastExp " << contrastExpUniformDataIn_
++			    << " tone_tex " << textureUniformTone_
+ 			    << " tex_step " << textureUniformStep_
+ 			    << " tex_size " << textureUniformSize_
+ 			    << " stride_factor " << textureUniformStrideFactor_
+@@ -161,10 +159,16 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 	switch (outputFormat) {
+ 	case formats::ARGB8888:
+ 	case formats::XRGB8888:
++#ifdef __ANDROID__
++		/* The output texture is ABGR8888 there. */
++		egl_.pushEnv(shaderEnv, "#define SWAP_BLUE");
++#endif
+ 		break;
+ 	case formats::ABGR8888:
+ 	case formats::XBGR8888:
++#ifndef __ANDROID__
+ 		egl_.pushEnv(shaderEnv, "#define SWAP_BLUE");
++#endif
+ 		break;
+ 	default:
+ 		LOG(Debayer, Error) << "Unsupported output format";
+@@ -507,17 +511,12 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	glUniform3f(awbUniformDataIn_, params.gains[0], params.gains[1], params.gains[2]);
+ 	LOG(Debayer, Debug) << " awbUniformDataIn_ " << awbUniformDataIn_ << " data " << params.gains;
+ 
+-	/*
+-	 * Gamma
+-	 */
+-	glUniform1f(gammaUniformDataIn_, params.gamma);
+-	LOG(Debayer, Debug) << " gammaUniformDataIn_ " << gammaUniformDataIn_ << " data " << params.gamma;
+-
+-	/*
+-	 * Contrast
+-	 */
+-	glUniform1f(contrastExpUniformDataIn_, params.contrastExp);
+-	LOG(Debayer, Debug) << " contrastExpUniformDataIn_ " << contrastExpUniformDataIn_ << " data " << params.contrastExp;
++	if (params.toneLutVersion != toneLutVersion_) {
++		egl_.updateTexture2D(*eglImageToneLookup_, params.toneLut.data());
++		toneLutVersion_ = params.toneLutVersion;
++		glUniform1i(textureUniformTone_, eglImageToneLookup_->texture_unit_uniform_id_);
++		LOG(Debayer, Debug) << "Tone texture updated to version " << *toneLutVersion_;
++	}
+ 
+ 	return;
+ }
+@@ -650,6 +649,7 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	metadata.sequence = input->metadata().sequence;
+ 	metadata.timestamp = input->metadata().timestamp;
+ 
++	const bool all = frame % SwStatsCpu::kStatPerNumFrames == 0;
+ 	std::optional<MappedFrameBuffer> inMapped;
+ 	std::optional<DmaSyncer> inDmaSyncer;
+ 
+@@ -661,7 +661,7 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	metadata.planes()[0].bytesused = output->planes()[0].length;
+ 
+ 	/* Calculate stats for the whole frame */
+-	if (frame % SwStatsCpu::kStatPerNumFrames) {
++	if (!all && !params.focusing) {
+ 		stats_->finishFrame(frame, 0);
+ 	} else {
+ 		if (!inMapped) {
+@@ -674,7 +674,10 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 			inDmaSyncer.emplace(input->planes()[0].fd, DmaSyncer::SyncType::Read);
+ 			inMapped.emplace(input, MappedFrameBuffer::MapFlag::Read);
+ 		}
+-		stats_->processFrame(frame, 0, inMapped.value());
++		if (all)
++			stats_->processFrame(frame, 0, inMapped.value());
++		else
++			stats_->processFocus(frame, 0, inMapped.value());
+ 	}
+ 	inDmaSyncer.reset();
+ 
+@@ -718,6 +721,10 @@ int DebayerEGL::start()
+ 		egl_.createTexture2D(*eglImageLscLookup_, nullptr, GL_LINEAR);
+ 	}
+ 
++	eglImageToneLookup_.emplace(GL_RGBA, DebayerParams::kToneSize, 1,
++				    DebayerParams::kToneSize * 4, GL_TEXTURE3, 3);
++	egl_.createTexture2D(*eglImageToneLookup_, nullptr, GL_LINEAR);
++
+ 	return 0;
+ }
+ 
+@@ -728,6 +735,8 @@ void DebayerEGL::stop()
+ 
+ 	eglImageLscLookup_.reset();
+ 	lscLutVersion_.reset();
++	eglImageToneLookup_.reset();
++	toneLutVersion_.reset();
+ 
+ 	if (programId_)
+ 		glDeleteProgram(programId_);
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 067524e..10c8234 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -61,6 +61,7 @@ public:
+ 	void stop() override;
+ 
+ 	const SharedFD &getStatsFD() override { return stats_->getStatsFD(); }
++	void setFocusWindow(const Rectangle &window) override { stats_->setFocusWindow(window); }
+ 
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) override;
+ 
+@@ -90,6 +91,10 @@ private:
+ 	std::optional<eGLImage> eglImageLscLookup_;
+ 	std::optional<uint64_t> lscLutVersion_;
+ 
++	/* Tone curve lookup table */
++	std::optional<eGLImage> eglImageToneLookup_;
++	std::optional<uint64_t> toneLutVersion_;
++
+ 	/* Shader parameters */
+ 	float firstRed_x_;
+ 	float firstRed_y_;
+@@ -116,11 +121,8 @@ private:
+ 	/* Black Level compensation */
+ 	GLint blackLevelUniformDataIn_;
+ 
+-	/* Gamma */
+-	GLint gammaUniformDataIn_;
+-
+-	/* Contrast */
+-	GLint contrastExpUniformDataIn_;
++	/* Tone curve */
++	GLint textureUniformTone_;
+ 
+ 	Size nativeOutputSize_;
+ 	Rectangle window_;
+diff --git a/src/libcamera/software_isp/meson.build b/src/libcamera/software_isp/meson.build
+index 15f9e40..a7c7a18 100644
+--- a/src/libcamera/software_isp/meson.build
++++ b/src/libcamera/software_isp/meson.build
+@@ -23,6 +23,7 @@ libcamera_internal_sources += files([
+     'benchmark.cpp',
+     'debayer.cpp',
+     'debayer_cpu.cpp',
++    'module_calibration.cpp',
+     'software_isp.cpp',
+     'swstats_cpu.cpp',
+ ])
+@@ -37,4 +38,7 @@ if mesa_works
+         libegl,
+         libglesv2,
+     ]
++    if host_machine.system() == 'android'
++        libcamera_deps += [cc.find_library('nativewindow')]
++    endif
+ endif
+diff --git a/src/libcamera/software_isp/module_calibration.cpp b/src/libcamera/software_isp/module_calibration.cpp
+new file mode 100644
+index 0000000..0836182
+--- /dev/null
++++ b/src/libcamera/software_isp/module_calibration.cpp
+@@ -0,0 +1,127 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Calibration measured at the factory, from a camera module's EEPROM
++ *
++ * No two camera modules see colours quite alike. The maker measures each one
++ * under a reference light and stores the result next to that of the module
++ * the tuning was made with. The layout is the one of Motorola's modules.
++ */
++
++#include "module_calibration.h"
++
++#include <array>
++#include <cmath>
++#include <stdint.h>
++
++#include <libcamera/base/file.h>
++#include <libcamera/base/log.h>
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(ModuleCalibration)
++
++namespace {
++
++/* Focus: distance in mm and lens position, for a near and a far object */
++constexpr unsigned int kFocus = 0x27;
++constexpr unsigned int kFocusChecksum = 0x3f;
++
++constexpr unsigned int kColour = 0x41;
++constexpr unsigned int kLimits = 0x47;		/* 1/1000: red below, above, blue below, above */
++constexpr unsigned int kReference = 0x53;	/* red/green, blue/green in 1/16384 */
++constexpr unsigned int kModule = 0x61;
++constexpr unsigned int kColourChecksum = 0x6c;
++
++using Data = std::array<uint8_t, kColourChecksum + 2>;
++
++unsigned int read16(const Data &data, unsigned int offset)
++{
++	return data[offset] << 8 | data[offset + 1];
++}
++
++/* CRC-16 of the block that ends at the checksum */
++bool intact(const Data &data, unsigned int start, unsigned int end)
++{
++	uint16_t crc = 0;
++	for (unsigned int i = start; i < end; i++) {
++		crc ^= data[i] << 8;
++		for (unsigned int bit = 0; bit < 8; bit++)
++			crc = crc & 0x8000 ? crc << 1 ^ 0x8005 : crc << 1;
++	}
++	return crc == read16(data, end);
++}
++
++std::vector<float> colourResponse(const Data &data)
++{
++	if (!intact(data, kColour, kColourChecksum))
++		return {};
++
++	std::vector<float> response{ 1.0f, 1.0f, 1.0f };
++	for (unsigned int i = 0; i < 2; i++) {
++		const float reference = read16(data, kReference + 2 * i) / 16384.0f;
++		const float module = read16(data, kModule + 2 * i) / 16384.0f;
++		const float below = data[kLimits + 2 * i] / 1000.0f;
++		const float above = data[kLimits + 2 * i + 1] / 1000.0f;
++
++		if (reference < 0.1f || module < reference - below ||
++		    module > reference + above)
++			return {};
++		response[2 * i] = module / reference;
++	}
++	return response;
++}
++
++std::vector<int32_t> lensRange(const Data &data)
++{
++	if (!intact(data, kFocus, kFocusChecksum))
++		return {};
++
++	const int32_t near = read16(data, kFocus + 2);
++	const int32_t far = read16(data, kFocus + 6);
++	if (far >= near)
++		return {};
++	return { far, near };
++}
++
++} /* namespace */
++
++/**
++ * \brief Read what the factory measured of a camera module
++ * \param[in] sensorPath The sysfs path of the I2C sensor
++ *
++ * The EEPROM is looked for on the bus of the sensor.
++ *
++ * \return The calibration, with empty members for what is missing or not valid
++ */
++ModuleCalibration readModuleCalibration(const std::string &sensorPath)
++{
++	const size_t address = sensorPath.rfind('-');
++	if (address == std::string::npos || sensorPath.find('/', address) != std::string::npos)
++		return {};
++
++	for (const char *eeprom : { "-0050/eeprom", "-0051/eeprom" }) {
++		File file(sensorPath.substr(0, address) + eeprom);
++		if (!file.exists())
++			continue;
++
++		Data data{};
++		if (!file.open(File::OpenModeFlag::ReadOnly) ||
++		    file.read(data) != static_cast<ssize_t>(data.size())) {
++			LOG(ModuleCalibration, Warning)
++				<< "Can't read " << file.fileName();
++			continue;
++		}
++
++		ModuleCalibration calibration{ colourResponse(data), lensRange(data) };
++		LOG(ModuleCalibration, Info)
++			<< "Factory calibration in " << file.fileName() << ": colour "
++			<< (calibration.response.empty() ? "not valid" : "valid")
++			<< ", focus "
++			<< (calibration.lensRange.empty() ? "not valid" : "valid");
++		return calibration;
++	}
++
++	return {};
++}
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/software_isp/module_calibration.h b/src/libcamera/software_isp/module_calibration.h
+new file mode 100644
+index 0000000..8cacd86
+--- /dev/null
++++ b/src/libcamera/software_isp/module_calibration.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Colour calibration measured at the factory, from a camera module's EEPROM
++ */
++
++#pragma once
++
++#include <stdint.h>
++#include <string>
++#include <vector>
++
++namespace libcamera {
++
++struct ModuleCalibration {
++	/* Relative response to red, green and blue */
++	std::vector<float> response;
++	/* Lens positions for far and near objects, 65536 being the full travel */
++	std::vector<int32_t> lensRange;
++};
++
++ModuleCalibration readModuleCalibration(const std::string &sensorPath);
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index 71b95a1..187e648 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -29,6 +29,7 @@
+ #include "libcamera/internal/software_isp/quad_bayer.h"
+ 
+ #include "debayer_cpu.h"
++#include "module_calibration.h"
+ #if HAVE_DEBAYER_EGL
+ #include "debayer_egl.h"
+ #endif
+@@ -67,6 +68,11 @@ LOG_DEFINE_CATEGORY(SoftwareIsp)
+  * \brief A signal emitted when the metadata for IPA is ready
+  */
+ 
++/**
++ * \var SoftwareIsp::setLensPosition
++ * \brief A signal emitted when the focus lens shall move
++ */
++
+ /**
+  * \var SoftwareIsp::setSensorControls
+  * \brief A signal emitted when the values to write to the sensor controls are
+@@ -79,7 +85,7 @@ LOG_DEFINE_CATEGORY(SoftwareIsp)
+  * \param[in] sensor Pointer to the CameraSensor instance owned by the pipeline handler
+  * \param[out] ipaControls The IPA controls to update
+  */
+-SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
++SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, CameraSensor *sensor,
+ 			 ControlInfoMap *ipaControls)
+ 	: ispWorkerThread_("SWIspWorker"),
+ 	  dmaHeap_(DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap |
+@@ -166,11 +172,16 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 		return;
+ 	}
+ 
++	const ModuleCalibration calibration =
++		readModuleCalibration(sensor->device()->devicePath());
++
+ 	ret = ipa_->init(IPASettings{ ipaTuningFile, sensor->model() },
+ 			 debayer_->getStatsFD(),
+ 			 sharedParams_.fd(),
+ 			 sensorInfo,
+ 			 sensor->controls(),
++			 calibration.response,
++			 calibration.lensRange,
+ 			 ipaControls,
+ 			 &ccmEnabled_,
+ 			 &lscEnabled_,
+@@ -187,6 +198,10 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 					    metadataReady.emit(frame, metadata);
+ 				    });
+ 	ipa_->setSensorControls.connect(this, &SoftwareIsp::setSensorCtrls);
++	ipa_->setLensPosition.connect(this,
++				      [this](int32_t position) {
++					      setLensPosition.emit(position);
++				      });
+ 
+ 	debayer_->moveToThread(&ispWorkerThread_);
+ }
+@@ -303,7 +318,8 @@ int SoftwareIsp::configure(const StreamConfiguration &inputCfg,
+ {
+ 	ASSERT(ipa_ && debayer_);
+ 
+-	int ret = ipa_->configure(configInfo, ipaControls);
++	startControls_.clear();
++	int ret = ipa_->configure(configInfo, ipaControls, &startControls_);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -346,6 +362,10 @@ int SoftwareIsp::exportBuffers(const Stream *stream, unsigned int count,
+  */
+ void SoftwareIsp::queueRequest(const uint32_t frame, const ControlList &controls)
+ {
++	const auto &windows = controls.get(controls::AfWindows);
++	if (windows && !windows->empty())
++		debayer_->setFocusWindow((*windows)[0]);
++
+ 	ipa_->queueRequest(frame, controls);
+ }
+ 
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 5918024..71a89aa 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
++#include <algorithm>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/stream.h>
+@@ -419,6 +421,31 @@ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
++/* The part of the frame to measure sharpness in, as asked for */
++void SwStatsCpu::placeFocusWindow()
++{
++	const uint64_t request = focusRequest_;
++	const Size size = window_.size();
++	/* A smaller area has too little detail to measure */
++	const Size least{ size.width / 8, size.height / 8 };
++	Size focus{ static_cast<unsigned int>(request >> 32 & 0xffff),
++		    static_cast<unsigned int>(request >> 48) };
++	Point centre;
++	if (focus.isNull()) {
++		/* Several cells, as things may be at different distances */
++		focus = { size.width * 3 / 5, size.height * 3 / 5 };
++		centre = Rectangle(size).center();
++		focusColumns_ = SwIspStats::kFocusColumns;
++		focusRows_ = SwIspStats::kFocusRows;
++	} else {
++		centre.x = (request & 0xffff) + focus.width / 2;
++		centre.y = (request >> 16 & 0xffff) + focus.height / 2;
++		focusColumns_ = focusRows_ = 1;
++	}
++	focus = focus.expandedTo(least).boundedTo(size);
++	focusWindow_ = focus.centeredTo(centre).enclosedIn(Rectangle(size));
++}
++
+ /**
+  * \brief Reset state to start statistics gathering for a new frame
+  * \param[in] frame The frame number
+@@ -433,10 +460,14 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 	if (window_.width == 0)
+ 		LOG(SwStatsCpu, Error) << "Calling startFrame() without setWindow()";
+ 
++	placeFocusWindow();
++
+ 	for (auto &s : stats_) {
+ 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		s.numPixels_ = 0;
+ 		s.yHistogram.fill(0);
++		s.focus_.fill({});
++		s.zones_.fill({});
+ 	}
+ }
+ 
+@@ -455,9 +486,18 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		sharedStats_->numPixels_ = 0;
+ 		sharedStats_->yHistogram.fill(0);
++		sharedStats_->focus_.fill({});
++		sharedStats_->zones_ = stats_[0].zones_;
+ 		for (const auto &s : stats_) {
+ 			sharedStats_->sum_ += s.sum_;
+ 			sharedStats_->numPixels_ += s.numPixels_;
++			for (unsigned int j = 0; j < s.focus_.size(); j++) {
++				sharedStats_->focus_[j].diff += s.focus_[j].diff;
++				sharedStats_->focus_[j].fine += s.focus_[j].fine;
++				sharedStats_->focus_[j].coarse += s.focus_[j].coarse;
++				sharedStats_->focus_[j].sum += s.focus_[j].sum;
++				sharedStats_->focus_[j].samples += s.focus_[j].samples;
++			}
+ 			for (unsigned int j = 0; j < SwIspStats::kYHistogramSize; j++)
+ 				sharedStats_->yHistogram[j] += s.yHistogram[j];
+ 		}
+@@ -465,6 +505,8 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 		sharedStats_->sum_ >>= sumShift_;
+ 	}
+ 
++	sharedStats_->focusCells_ = valid && focusLine_ ? focusColumns_ * focusRows_ : 0;
++
+ 	sharedStats_->valid = valid;
+ 	statsReady.emit(frame, bufferId);
+ }
+@@ -516,6 +558,7 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+ {
+ 	stride_ = inputCfg.stride;
+ 	stats_.resize(statsBufferCount);
++	focusLine_ = false;
+ 
+ 	BayerFormat bayerFormat =
+ 		BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
+@@ -567,6 +610,10 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+ 		xShift_ = 0;
+ 		sumShift_ = 0;
+ 		processFrame_ = &SwStatsCpu::processBayerFrame2;
++		/* The green samples of the first line */
++		focusLine_ = bitDepth == 10;
++		focusOffset_ = bayerFormat.order == BayerFormat::BGGR ||
++			       bayerFormat.order == BayerFormat::RGGB;
+ 
+ 		switch (bayerFormat.order) {
+ 		case BayerFormat::BGGR:
+@@ -631,6 +678,121 @@ void SwStatsCpu::setWindow(const Rectangle &window)
+ 	window_.height &= ~(patternSize_.height - 1);
+ }
+ 
++/**
++ * \brief Select the part of the picture for which sharpness is measured
++ * \param[in] window The area inside the statistics window, or an empty one for
++ * the middle of the picture
++ *
++ * This may be called from any thread. It takes effect with the next frame.
++ */
++void SwStatsCpu::setFocusWindow(const Rectangle &window)
++{
++	auto pack = [](int64_t value) {
++		return static_cast<uint64_t>(std::clamp<int64_t>(value, 0, 65535));
++	};
++
++	focusRequest_ = pack(window.x) | pack(window.y) << 16 |
++			pack(window.width) << 32 | pack(window.height) << 48;
++}
++
++/* Sum up the colours of two lines for each zone, with all 10 bits. */
++void SwStatsCpu::zoneStats10P(const uint8_t *src, unsigned int y, SwIspStats &stats)
++{
++	constexpr unsigned int kSaturated = 0.95 * 1024;
++	constexpr unsigned int columns = SwIspStats::kZoneColumns;
++	const unsigned int groups = window_.width / 4 / columns;
++	const unsigned int row = std::min<unsigned int>(y * SwIspStats::kZoneRows / window_.height,
++							SwIspStats::kZoneRows - 1);
++	const bool blueSecond = stats0_ == &SwStatsCpu::statsGBRG10PLine0;
++
++	const uint8_t *line0 = src + window_.x * 5 / 4;
++	const uint8_t *line1 = line0 + stride_;
++	if (swapLines_)
++		std::swap(line0, line1);
++
++	for (unsigned int c = 0; c < columns; c++) {
++		uint32_t red = 0, green = 0, blue = 0, samples = 0;
++
++		for (unsigned int i = 0; i < groups; i++, line0 += 5, line1 += 5) {
++			const unsigned int a = line0[0] << 2 | (line0[4] & 3);
++			const unsigned int b = line0[1] << 2 | (line0[4] >> 2 & 3);
++			const unsigned int d = line1[0] << 2 | (line1[4] & 3);
++			const unsigned int e = line1[1] << 2 | (line1[4] >> 2 & 3);
++			if (std::max({ a, b, d, e }) >= kSaturated)
++				continue;
++
++			/* BG over GR, or GB over RG */
++			blue += blueSecond ? b : a;
++			red += blueSecond ? d : e;
++			green += blueSecond ? a + e : b + d;
++			samples++;
++		}
++
++		SwIspStats::Zone &zone = stats.zones_[row * columns + c];
++		zone.sum[0] += red;
++		zone.sum[1] += green / 2;
++		zone.sum[2] += blue;
++		zone.samples += samples;
++		zone.all += groups;
++	}
++}
++
++/*
++ * Compare the mean of the two green samples in each group of four pixels with
++ * the next group, inside the focus window. The mean lowers the noise.
++ *
++ * Most of what is left of it is different on the next line of the same colours,
++ * while edges are on both, so the product of the two is nearly free of noise.
++ */
++void SwStatsCpu::focusStats10P(const uint8_t *src, const uint8_t *next, unsigned int y,
++			       SwIspStats &stats)
++{
++	const unsigned int groups = focusWindow_.width / 4 / focusColumns_;
++	const unsigned int offset = ((window_.x + focusWindow_.x) / 4) * 5 + focusOffset_;
++	const unsigned int row = std::min((y - focusWindow_.y) * focusRows_ / focusWindow_.height,
++					  focusRows_ - 1);
++
++	src += offset;
++	next = next ? next + offset : src;
++
++	for (unsigned int column = 0; column < focusColumns_; column++) {
++		int64_t diff = 0, sum = 0, fine = 0, coarse = 0;
++		int last0 = src[0] + src[2], last1 = next[0] + next[2];
++		int block0 = 0, block1 = 0, before0 = 0, before1 = 0;
++
++		for (unsigned int i = 1; i < groups; i++) {
++			src += 5;
++			next += 5;
++			const int value0 = src[0] + src[2], value1 = next[0] + next[2];
++			const int d0 = value0 - last0, d1 = value1 - last1;
++			diff += d0 * d0;
++			fine += d0 * d1;
++			sum += value0;
++			last0 = value0;
++			last1 = value1;
++
++			block0 += value0;
++			block1 += value1;
++			if (i % 4 == 0) {
++				if (i > 4)
++					coarse += (block0 - before0) * (block1 - before1);
++				before0 = block0;
++				before1 = block1;
++				block0 = block1 = 0;
++			}
++		}
++		src += 5;
++		next += 5;
++
++		SwIspStats::Focus &cell = stats.focus_[row * focusColumns_ + column];
++		cell.diff += diff;
++		cell.fine += fine;
++		cell.coarse += coarse;
++		cell.sum += sum / 2;
++		cell.samples += groups - 1;
++	}
++}
++
+ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ {
+ 	const uint8_t *src = in.planes()[0].data();
+@@ -649,6 +811,12 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ 		linePointers[1] = src;
+ 		linePointers[2] = src + stride_;
+ 		(this->*stats0_)(linePointers, stats_[0]);
++		if (focusLine_ && y >= static_cast<unsigned int>(focusWindow_.y) &&
++		    y < focusWindow_.y + focusWindow_.height)
++			focusStats10P(src, y + 3 < window_.height ? src + stride_ * 2 : nullptr, y, stats_[0]);
++		/* Few lines tell the colours of a zone well enough. */
++		if (focusLine_ && y % 16 == 0)
++			zoneStats10P(src, y, stats_[0]);
+ 		src += stride_ * 2;
+ 	}
+ }
+@@ -688,4 +856,38 @@ void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuff
+ 	bench_.finishFrame();
+ }
+ 
++/**
++ * \brief Measure only the sharpness of a frame
++ * \param[in] frame The frame number
++ * \param[in] bufferId ID of the statistics buffer
++ * \param[in] input The frame to process
++ *
++ * For frames without statistics while the lens moves. The statistics are not
++ * valid then, except for the sharpness.
++ */
++void SwStatsCpu::processFocus(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input)
++{
++	if (!focusLine_) {
++		finishFrame(frame, bufferId);
++		return;
++	}
++
++	placeFocusWindow();
++	SwIspStats &stats = stats_[0];
++	stats.focus_.fill({});
++
++	const unsigned int bottom = focusWindow_.y + focusWindow_.height;
++	for (unsigned int y = (focusWindow_.y + 1) & ~1; y < bottom; y += 2) {
++		if (y & ySkipMask_)
++			continue;
++		const uint8_t *src = input.planes()[0].data() + (window_.y + y) * stride_;
++		focusStats10P(src, y + 3 < window_.height ? src + stride_ * 2 : nullptr, y, stats);
++	}
++
++	sharedStats_->valid = false;
++	sharedStats_->focus_ = stats.focus_;
++	sharedStats_->focusCells_ = focusColumns_ * focusRows_;
++	statsReady.emit(frame, bufferId);
++}
++
+ } /* namespace libcamera */
+-- 
+2.56.1
+

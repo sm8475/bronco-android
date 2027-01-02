@@ -1,0 +1,19 @@
+set_prop(vendor_init, vendor_bronco_prop)
+set_prop(vendor_init, vendor_radio_open_prop)
+allow vendor_init sysfs_leds:file w_file_perms;
+# waits for these nodes
+allow vendor_init { tee_device qseecom_heap_device }:chr_file getattr;
+# RAM that holds what the modem writes
+allow vendor_init tmpfs:dir relabelfrom;
+allow init vendor_modem_ram_file:dir mounton;
+allow vendor_init self:capability2 block_suspend;
+allow init mnt_vendor_file:dir mounton;
+# init looks at processes whose /proc entries hidepid hides.
+dontaudit init self:capability sys_ptrace;
+# copies the calibration of the fingerprint sensor out of persist
+r_dir_file(vendor_init, vendor_persist_ro_file)
+allow vendor_init mnt_vendor_file:dir { create_dir_perms mounton };
+allow vendor_init mnt_vendor_file:file create_file_perms;
+set_prop(vendor_init, vendor_fingerprint_prop)
+allow vendor_init proc_swappiness:file w_file_perms;
+allow vendor_init sysfs_gpio_aggregator:file w_file_perms;

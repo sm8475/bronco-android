@@ -1,0 +1,8 @@
+sh_binary {
+    name: "modem-up",
+    vendor: true,
+    src: "modem-up.sh",
+    filename: "modem-up",
+    init_rc: ["radio-bronco.rc"],
+    required: ["radio-hal-open", "rmtfs", "tqftpserv"],
+}

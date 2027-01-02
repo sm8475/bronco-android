@@ -1,0 +1,17 @@
+Leave the brightness curve to Android's own table.
+
+The brightness table in the framework overlay already follows the curve of this panel.
+The composer applied a second one unless the driver reports a linear scale, which made
+dim levels far too bright: 30 % gave 3233 of 4095 instead of about 1230.
+
+--- a/utils/SysfsBacklightController.cpp
++++ b/utils/SysfsBacklightController.cpp
+@@ -134,7 +134,7 @@
+   // If the scale is "linear", the hardware handles the perceptual encoding.
+   // Otherwise (unknown or "non-linear"), the hardware is "passthrough" and we must
+   // apply the HLG OETF in the HAL.
+-  bool hw_handles_encoding = file_contents == "linear";
++  bool hw_handles_encoding = true;
+ 
+   ALOGI("Backlight %s (powered=%s max=%d %s encoding)", path.str().c_str(),
+         powered ? "yes" : "no", max,

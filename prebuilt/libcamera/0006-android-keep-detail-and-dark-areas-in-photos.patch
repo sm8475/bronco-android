@@ -1,0 +1,154 @@
+Subject: [PATCH] android: jpeg: keep more detail and real black in photos
+
+Noise reduction looked at each pixel alone and took weak detail for noise.
+Compare the detail of five by five pixels with that of the evenest places.
+Dark areas were nearly doubled in brightness, which turned black to grey.
+Add less than half of that, and little to what is meant to be black.
+---
+--- a/src/android/jpeg/denoise.cpp
++++ b/src/android/jpeg/denoise.cpp
+@@ -93,9 +93,39 @@
+ 		return noise;
+ 	}
+ 
++	/* The same for a value that is no difference */
++	std::array<float, kGroups> lowest() const
++	{
++		std::array<unsigned int, kSteps> all = {};
++		unsigned int everything = 0;
++		std::array<unsigned int, kGroups> totals = {};
++		for (int g = 0; g < kGroups; g++)
++			for (int i = 0; i < kSteps; i++) {
++				all[i] += counts_[g][i];
++				totals[g] += counts_[g][i];
++				everything += counts_[g][i];
++			}
++		std::array<float, kGroups> low;
++		for (int g = 0; g < kGroups; g++)
++			low[g] = totals[g] < 400 ? lowQuarter(all, everything) : lowQuarter(counts_[g], totals[g]);
++		return low;
++	}
++
+ private:
+ 	static constexpr int kSteps = 256;
+ 
++	/* Value that a quarter of the places are below */
++	static float lowQuarter(const std::array<unsigned int, kSteps> &counts, unsigned int total)
++	{
++		unsigned int sum = 0;
++		for (int i = 0; i < kSteps; i++) {
++			sum += counts[i];
++			if (sum * 4 >= total)
++				return i;
++		}
++		return kSteps - 1;
++	}
++
+ 	/* Spread that has a quarter of its differences below that of COUNTS */
+ 	static float quartile(const std::array<unsigned int, kSteps> &counts)
+ 	{
+@@ -327,6 +357,49 @@
+ 	});
+ 
+ 	/*
++	 * How much fine detail there is around each pixel, noise included: the mean
++	 * square of what was taken out, over five by five pixels, in quarters.
++	 */
++	const auto detail = std::make_unique_for_overwrite<uint16_t[]>(pixels);
++	parallelRows(height, [&](unsigned int first, unsigned int last) {
++		std::vector<uint32_t> sum(width + 4);
++		for (unsigned int y = first; y < last; y++) {
++			uint32_t *in = sum.data() + 2;
++			std::fill(sum.begin(), sum.end(), 0);
++			for (int j = -2; j <= 2; j++) {
++				const size_t row = size_t(std::clamp<int>(y + j, 0, height - 1)) * width;
++				const uint8_t *a = &luma[row], *b = &soft[row];
++				for (unsigned int x = 0; x < width; x++) {
++					const int d = a[x] - b[x];
++					in[x] += d * d;
++				}
++			}
++			in[-1] = in[-2] = in[0];
++			in[width] = in[width + 1] = in[width - 1];
++			uint16_t *out = &detail[size_t(y) * width];
++			for (int x = 0; x < static_cast<int>(width); x++)
++				out[x] = std::min<uint32_t>((in[x - 2] + in[x - 1] + in[x] + in[x + 1] + in[x + 2]) * 4 / 25, 65535);
++		}
++	});
++
++	/* The quarter of the places with the least of it has nothing but noise. */
++	NoiseMeter detailMeter;
++	for (unsigned int y = 0; y + 1 < rows; y += 3) {
++		for (unsigned int x = 0; x < columns; x++) {
++			const size_t pixel = (size_t(y) * width + x) * kBlock;
++			detailMeter.add(ring(x, y) + soft[pixel] * kLevels / 256,
++					std::lround(std::sqrt(detail[pixel]) * 8));
++		}
++	}
++	const std::array<float, kGroups> least = detailMeter.lowest();
++	std::array<float, kGroups> noFine, noCoarse;
++	for (int g = 0; g < kGroups; g++) {
++		const float energy = least[g] * least[g] / 64;
++		noFine[g] = energy * 1.8f;
++		noCoarse[g] = energy * 1.2f;
++	}
++
++	/*
+ 	 * Colour over about the width of a stroke of small print: much less noisy than
+ 	 * that of a pixel, so that weaker colour detail stands out of the noise. In
+ 	 * quarters. Along the rows first, and across them when it is needed.
+@@ -405,8 +478,17 @@
+ 				const int old = luma[size_t(y) * width + x];
+ 				const int middle = row[x];
+ 				const int group = rings[x] + around * kLevels / 256;
+-				const int bright = around + keepCoarse[group][middle - around + 256] +
+-						   keepLuma[group][old - middle + 256];
++				/* Areas with more than noise keep what a pixel on its own would lose. */
++				const float energy = detail[size_t(y) * width + x] + 0.01f;
++				const float fine = std::max(1.0f - noFine[group] / energy, 0.0f);
++				const float wide = std::max(1.0f - noCoarse[group] / energy, 0.0f);
++				auto most = [](int alone, int full, float share) {
++					const int part = std::lround(full * share);
++					return std::abs(part) > std::abs(alone) ? part : alone;
++				};
++				const int bright = around +
++						   most(keepCoarse[group][middle - around + 256], middle - around, wide) +
++						   most(keepLuma[group][old - middle + 256], old - middle, fine);
+ 
+ 				const int16_t *t = &tint[x * 2];
+ 				auto part = [&](int value, int average, int near) {
+--- a/src/android/jpeg/shadows.cpp
++++ b/src/android/jpeg/shadows.cpp
+@@ -21,6 +21,12 @@
+ constexpr int kCell = 64;
+ constexpr int kLevels = 16;
+ 
++/* Most that is added to dark areas. More looks hazy, because black turns grey. */
++constexpr float kStrength = 0.45f;
++
++/* Areas darker than this are meant to be black and get less. */
++constexpr float kBlack = 0.16f;
++
+ struct Cell {
+ 	float sum = 0;
+ 	float count = 0;
+@@ -34,8 +40,8 @@
+ 		/* Full for dark areas, none from the middle on. Black stays black. */
+ 		const float x = i / 255.0f;
+ 		const float dark = std::clamp(1.0f - x / 0.45f, 0.0f, 1.0f);
+-		const float black = std::clamp(x / 0.06f, 0.0f, 1.0f);
+-		table[i] = std::lround(256 * (1.0f + strength * dark * dark * (0.3f + 0.7f * black)));
++		const float black = std::clamp(x / kBlack, 0.0f, 1.0f);
++		table[i] = std::lround(256 * (1.0f + strength * dark * dark * black));
+ 	}
+ 	return table;
+ }
+@@ -47,7 +53,7 @@
+ {
+ 	const int columns = width / kCell + 2;
+ 	const int rows = height / kCell + 2;
+-	const float strength = 1.0f / (1.0f + 0.04f * std::max(gain - 1.0f, 0.0f));
++	const float strength = kStrength / (1.0f + 0.04f * std::max(gain - 1.0f, 0.0f));
+ 
+ 	auto brightness = [](const uint8_t *p) {
+ 		return (p[0] * 77 + p[1] * 150 + p[2] * 29 + 128) >> 8;

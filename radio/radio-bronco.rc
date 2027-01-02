@@ -1,0 +1,53 @@
+# Mobile network. The modem starts late: nothing else in the boot waits for it.
+on post-fs-data
+    # Files the modem reads and writes. 2903 (vendor_rfs) owns them, as in the stock system.
+    mkdir /data/vendor/tmp 0711 root root
+    mkdir /data/vendor/tmp/tqftpserv 0700 2903 2903
+    # Links to the modem's settings partitions, and its unpacked factory settings.
+    mkdir /mnt/vendor/rmtfs 0700 root root
+    mount tmpfs tmpfs /mnt/vendor/rmtfs nodev nosuid noexec size=8m,mode=0700
+    restorecon /mnt/vendor/rmtfs
+    mkdir /mnt/vendor/persist-ro 0700 root root
+
+on property:init.svc.vendor.modules=stopped
+    start bronco-modem-prepare
+
+# No journal replay: nothing is written. The kernel also locks the partition.
+on property:vendor.bronco.modem=prepared && property:vendor.bronco.persist=*
+    mount ext4 ${vendor.bronco.persist} /mnt/vendor/persist-ro ro nodev nosuid noexec noload,context=u:object_r:vendor_persist_ro_file:s0
+    start bronco-modem-files
+
+on property:vendor.bronco.modem=files
+    umount /mnt/vendor/persist-ro
+    start vendor.rmtfs
+    start vendor.tqftpserv
+    start bronco-modem
+
+service bronco-modem-prepare /vendor/bin/modem-up prepare
+    user root
+    group root
+    disabled
+    oneshot
+
+service bronco-modem-files /vendor/bin/modem-up files
+    user 2903
+    group 2903
+    disabled
+    oneshot
+
+# The modem saves its settings through this program, as in the stock system.
+service vendor.rmtfs /vendor/bin/rmtfs -o /mnt/vendor/rmtfs
+    user root
+    group root
+    disabled
+
+service vendor.tqftpserv /vendor/bin/tqftpserv
+    user 2903
+    group 2903
+    disabled
+
+service bronco-modem /vendor/bin/modem-up start
+    user root
+    group root
+    disabled
+    oneshot

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Declared by handheld_core_hardware.xml, but this vendor tree has no HAL. -->
+<permissions>
+    <unavailable-feature name="android.hardware.location.network" />
+    <unavailable-feature name="android.hardware.telephony.euicc" />
+</permissions>

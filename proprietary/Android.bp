@@ -1,0 +1,220 @@
+// Closed files of the phone's own firmware. fetch.sh puts them into files/.
+
+cc_prebuilt_binary {
+    name: "android.hardware.security.keymint-service-qti",
+    vendor: true,
+    srcs: ["files/android.hardware.security.keymint-service-qti"],
+    relative_install_path: "hw",
+    shared_libs: [
+        "android.hardware.keymaster@4.0",
+        "android.hardware.security.keymint-V1-ndk",
+        "android.hardware.security.rkp-V1-ndk",
+        "android.hardware.security.secureclock-V1-ndk",
+        "android.hardware.security.sharedsecret-V1-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libc++",
+        "libcrypto",
+        "libcutils",
+        "libhardware",
+        "libhidlbase",
+        "liblog",
+        "libqtikeymint",
+        "libutils",
+    ],
+    compile_multilib: "64",
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}
+
+cc_prebuilt_library_shared {
+    name: "android.hardware.gatekeeper@1.0-impl-qti",
+    vendor: true,
+    srcs: ["files/android.hardware.gatekeeper@1.0-impl-qti.so"],
+    relative_install_path: "hw",
+    shared_libs: [
+        "android.hardware.gatekeeper@1.0",
+        "libc++",
+        "libcutils",
+        "libhidlbase",
+        "libkeymasterdeviceutils",
+        "liblog",
+        "libqcbor",
+        "libutils",
+    ],
+    compile_multilib: "64",
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}
+
+cc_prebuilt_library_shared {
+    name: "libQSEEComAPI",
+    vendor: true,
+    srcs: ["files/libQSEEComAPI.so"],
+    shared_libs: [
+        "libc++",
+        "libcutils",
+        "libdmabufheap",
+        "libion",
+        "liblog",
+        "libutils",
+    ],
+    compile_multilib: "64",
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}
+
+cc_prebuilt_library_shared {
+    name: "libets_teeclient_v3",
+    vendor: true,
+    srcs: ["files/libets_teeclient_v3.so"],
+    shared_libs: [
+        "libQSEEComAPI",
+        "libc++",
+        "libcutils",
+        "libdmabufheap",
+        "libion",
+        "liblog",
+        "libutils",
+    ],
+    compile_multilib: "64",
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}
+
+cc_prebuilt_library_shared {
+    name: "libkeymasterdeviceutils",
+    vendor: true,
+    srcs: ["files/libkeymasterdeviceutils.so"],
+    shared_libs: [
+        "libQSEEComAPI",
+        "libc++",
+        "libcrypto",
+        "libcutils",
+        "libdmabufheap",
+        "libion",
+        "liblog",
+        "libspcom",
+    ],
+    compile_multilib: "64",
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}
+
+cc_prebuilt_library_shared {
+    name: "libkeymasterutils",
+    vendor: true,
+    srcs: ["files/libkeymasterutils.so"],
+    shared_libs: [
+        "libQSEEComAPI",
+        "libc++",
+        "libcrypto",
+        "libcutils",
+        "liblog",
+    ],
+    compile_multilib: "64",
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}
+
+cc_prebuilt_library_shared {
+    name: "libqcbor",
+    vendor: true,
+    srcs: ["files/libqcbor.so"],
+    shared_libs: [
+        "libc++",
+        "libcutils",
+        "liblog",
+        "libutils",
+    ],
+    compile_multilib: "64",
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}
+
+cc_prebuilt_library_shared {
+    name: "libqtikeymint",
+    vendor: true,
+    srcs: ["files/libqtikeymint.so"],
+    shared_libs: [
+        "android.hardware.keymaster@4.0",
+        "android.hardware.keymaster@4.1",
+        "android.hardware.security.keymint-V1-ndk",
+        "android.hardware.security.rkp-V1-ndk",
+        "android.hardware.security.secureclock-V1-ndk",
+        "android.hardware.security.sharedsecret-V1-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libc++",
+        "libcrypto",
+        "libcutils",
+        "libhidlbase",
+        "libkeymaster_messages",
+        "libkeymasterdeviceutils",
+        "libkeymasterutils",
+        "liblog",
+        "libqcbor",
+        "libutils",
+    ],
+    compile_multilib: "64",
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}
+
+cc_prebuilt_library_shared {
+    name: "libRbsFlow",
+    vendor: true,
+    srcs: ["files/libRbsFlow.so"],
+    shared_libs: [
+        "android.hardware.health@1.0",
+        "android.hardware.health@2.0",
+        "android.hardware.health@2.1",
+        "libc++",
+        "libcutils",
+        "libhidlbase",
+        "liblog",
+        "libutils",
+    ],
+    compile_multilib: "64",
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}
+
+cc_prebuilt_library_shared {
+    name: "libspcom",
+    vendor: true,
+    srcs: ["files/libspcom.so"],
+    shared_libs: [
+        "libc++",
+        "libcrypto",
+        "libcutils",
+        "libdmabufheap",
+        "libion",
+        "liblog",
+        "libutils",
+        "libvmmem",
+    ],
+    compile_multilib: "64",
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}

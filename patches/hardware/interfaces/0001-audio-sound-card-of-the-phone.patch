@@ -1,0 +1,371 @@
+audio: use the sound card of the phone
+
+The example service plays through the emulator's card and paces itself with sleeps. Here the
+driver sets the pace, with periods the audio processor accepts. Before the card is used,
+PrimaryMixer checks both coil pairs and reads back the mixer controls. Missing or
+invalid calibration limits gain from the first write. A routing failure leaves the
+module silent.
+
+--- a/audio/aidl/default/alsa/StreamAlsa.cpp
++++ b/audio/aidl/default/alsa/StreamAlsa.cpp
+@@ -67,6 +67,7 @@
+                                                    bytesToTransfer, mReadWriteRetries);
+                 ret != 0) {
+                 LOG(WARNING) << __func__ << ": write failed for device " << i << ": " << ret;
++                return ::android::INVALID_OPERATION;
+             }
+             maxLatency = std::max(maxLatency, proxy_get_latency(mAlsaDeviceProxies[i].get()));
+         }
+--- a/audio/aidl/default/include/core-impl/StreamPrimary.h
++++ b/audio/aidl/default/include/core-impl/StreamPrimary.h
+@@ -22,12 +22,12 @@
+ #include <android-base/thread_annotations.h>
+ 
+ #include "DriverStubImpl.h"
+-#include "StreamAlsaMonoPipe.h"
++#include "StreamAlsa.h"
+ #include "primary/PrimaryMixer.h"
+ 
+ namespace aidl::android::hardware::audio::core {
+ 
+-class StreamPrimary : public StreamAlsaMonoPipe {
++class StreamPrimary : public StreamAlsa {
+   public:
+     StreamPrimary(StreamContext* context, const Metadata& metadata);
+ 
+@@ -50,10 +50,6 @@
+     std::vector<alsa::DeviceProfile> getDeviceProfiles() override;
+     bool isStubStream();
+ 
+-    const bool mIsAsynchronous;
+-    int64_t mStartTimeNs = 0;
+-    long mFramesSinceStart = 0;
+-    bool mSkipNextTransfer = false;
+ 
+   private:
+     using AlsaDeviceId = std::pair<int, int>;
+--- a/audio/aidl/default/Module.cpp
++++ b/audio/aidl/default/Module.cpp
+@@ -32,6 +32,7 @@
+ #include "core-impl/ModuleStub.h"
+ #include "core-impl/ModuleUsb.h"
+ #include "core-impl/SoundDose.h"
++#include "primary/PrimaryMixer.h"
+ #include "core-impl/utils.h"
+ 
+ using aidl::android::hardware::audio::common::frameCountFromDurationMs;
+@@ -129,7 +130,8 @@
+ // static
+ std::optional<Module::Type> Module::typeFromString(const std::string& type) {
+     if (type == "default")
+-        return Module::Type::DEFAULT;
++        // Without a checked sound card the stub discards all sound.
++        return primary::PrimaryMixer::prepareCard() ? Module::Type::DEFAULT : Module::Type::STUB;
+     else if (type == "r_submix")
+         return Module::Type::R_SUBMIX;
+     else if (type == "stub")
+--- a/audio/aidl/default/ModulePrimary.cpp
++++ b/audio/aidl/default/ModulePrimary.cpp
+@@ -65,6 +65,11 @@
+         *bufferSizeFrames = sampleRateHz / 2;  // 1/2 of a second.
+         return ndk::ScopedAStatus::ok();
+     }
++    if (format.type == ::aidl::android::media::audio::common::AudioFormatType::PCM) {
++        // 40 ms. The audio DSP works in steps of 10 ms, so no power of two.
++        *bufferSizeFrames = sampleRateHz / 25;
++        return ndk::ScopedAStatus::ok();
++    }
+     return Module::calculateBufferSizeFrames(format, flags, latencyMs, sampleRateHz,
+                                              bufferSizeFrames);
+ }
+--- a/audio/aidl/default/primary/PrimaryMixer.cpp
++++ b/audio/aidl/default/primary/PrimaryMixer.cpp
+@@ -16,6 +16,16 @@
+ 
+ #define LOG_TAG "AHAL_PrimaryMixer"
+ 
++#include <algorithm>
++#include <iterator>
++
++#include <Log.h>
++#include <android-base/file.h>
++#include <android-base/parseint.h>
++#include <android-base/properties.h>
++#include <android-base/strings.h>
++
++#include "BroncoControls.h"
+ #include "PrimaryMixer.h"
+ 
+ namespace aidl::android::hardware::audio::core::primary {
+@@ -26,4 +36,117 @@
+     return gInstance;
+ }
+ 
++static bool setControl(struct mixer* mixer, const std::string& name, const std::string& value,
++                       bool calibrated = false) {
++    struct mixer_ctl* ctl = mixer_get_ctl_by_name(mixer, name.c_str());
++    if (ctl == nullptr) {
++        LOG(ERROR) << __func__ << ": no control " << name;
++        return false;
++    }
++    if (mixer_ctl_get_type(ctl) == MIXER_CTL_TYPE_ENUM) {
++        if (mixer_ctl_set_enum_by_string(ctl, value.c_str()) != 0) {
++            LOG(ERROR) << __func__ << ": " << name << " refuses " << value;
++            return false;
++        }
++        const int index = mixer_ctl_get_value(ctl, 0);
++        const char* now = index < 0 ? nullptr : mixer_ctl_get_enum_string(ctl, index);
++        if (now == nullptr || value != now) {
++            LOG(ERROR) << __func__ << ": " << name << " did not take " << value;
++            return false;
++        }
++        return true;
++    }
++    int number;
++    if (!::android::base::ParseInt(value, &number)) return false;
++    if (!calibrated) {
++        // Match the machine driver's unprotected limits from the first write.
++        if (name == "SpkrLeft PA Volume" || name == "SpkrRight PA Volume") {
++            number = std::min(number, 17);
++        } else if (name == "WSA_RX0 Digital Volume" || name == "WSA_RX1 Digital Volume") {
++            number = std::min(number, 81);
++        }
++    }
++    // The switches of the DSP routing report two values and keep only the first.
++    const unsigned int values =
++            mixer_ctl_get_type(ctl) == MIXER_CTL_TYPE_BOOL ? 1 : mixer_ctl_get_num_values(ctl);
++    for (unsigned int i = 0; i < values; i++) {
++        if (mixer_ctl_set_value(ctl, i, number) != 0 || mixer_ctl_get_value(ctl, i) != number) {
++            LOG(ERROR) << __func__ << ": " << name << " did not take " << value;
++            return false;
++        }
++    }
++    return true;
++}
++
++// The coil values that calibration measured on this phone: R0 in ohms (Q24) and T0
++// in degC (Q6) of the left and the right speaker. Without them the driver keeps the
++// amplifier gain low, so sound still works.
++static bool loadSpeakerCalibration(struct mixer* mixer) {
++    static constexpr char kFile[] = "/data/vendor/audio/speaker-calibration";
++    static constexpr char kControl[] = "Speaker Protection R0T0";
++    std::string text;
++    if (!::android::base::ReadFileToString(kFile, &text)) {
++        PLOG(WARNING) << __func__ << ": speakers stay quiet, cannot read " << kFile;
++        return false;
++    }
++    const auto fields = ::android::base::Tokenize(text, " \n");
++    struct mixer_ctl* ctl = mixer_get_ctl_by_name(mixer, kControl);
++    if (ctl == nullptr || fields.size() != 4 || mixer_ctl_get_num_values(ctl) != 8) {
++        LOG(ERROR) << __func__ << ": speakers stay quiet, no control or bad file";
++        return false;
++    }
++    // The driver checks the range of each value and refuses all if one is wrong.
++    long values[8] = {};
++    for (size_t i = 0; i < fields.size(); i++) {
++        if (!::android::base::ParseInt(fields[i], &values[i])) {
++            LOG(ERROR) << __func__ << ": speakers stay quiet, bad number";
++            return false;
++        }
++    }
++    long readback[8] = {};
++    if (values[0] <= 0 || values[2] <= 0 || mixer_ctl_set_array(ctl, values, 8) != 0 ||
++        mixer_ctl_get_array(ctl, readback, 8) != 0 ||
++        !std::equal(std::begin(values), std::end(values), readback)) {
++        LOG(ERROR) << __func__ << ": speakers stay quiet, values refused";
++        return false;
++    }
++    return true;
++}
++
++// static
++bool PrimaryMixer::prepareCard() {
++    if (::android::base::GetProperty("vendor.audio.card", "") != "ready") return false;
++    std::unique_ptr<struct mixer, decltype(&mixer_close)> mixer(mixer_open(kAlsaCard), mixer_close);
++    if (mixer == nullptr) {
++        LOG(ERROR) << __func__ << ": no mixer";
++        return false;
++    }
++    // The highest tested levels. The driver must enforce them, and it must keep the
++    // amplifier at 0 dB while the DSP cannot protect the speakers.
++    for (const auto& [name, limit] : std::initializer_list<std::pair<const char*, int>>{
++                 {"SpkrLeft PA Volume", 29},
++                 {"SpkrRight PA Volume", 29},
++                 {"WSA_RX0 Digital Volume", 84},
++                 {"WSA_RX1 Digital Volume", 84}}) {
++        struct mixer_ctl* ctl = mixer_get_ctl_by_name(mixer.get(), name);
++        if (ctl == nullptr || mixer_ctl_get_range_max(ctl) > limit) {
++            LOG(ERROR) << __func__ << ": no volume limit on " << name;
++            return false;
++        }
++    }
++    const bool calibrated = loadSpeakerCalibration(mixer.get());
++    for (const auto& [name, value] : kBroncoControls) {
++        if (!setControl(mixer.get(), name, value, calibrated)) {
++            // Leave the amplifiers disconnected.
++            for (const char* path : {"WSA_CODEC_DMA_RX_0 Audio Mixer MultiMedia1",
++                                     "SpkrLeft DAC Switch", "SpkrRight DAC Switch"}) {
++                setControl(mixer.get(), path, "0");
++            }
++            return false;
++        }
++    }
++    LOG(INFO) << __func__ << ": speakers and microphone connected";
++    return true;
++}
++
+ }  // namespace aidl::android::hardware::audio::core::primary
+--- a/audio/aidl/default/primary/PrimaryMixer.h
++++ b/audio/aidl/default/primary/PrimaryMixer.h
+@@ -26,8 +26,12 @@
+     static constexpr int kInvalidAlsaDevice = -1;
+     static constexpr int kAlsaCard = 0;
+     static constexpr int kAlsaDevice = 0;
++    static constexpr int kAlsaCaptureDevice = 2;
+ 
+     static PrimaryMixer& getInstance();
++    // Connect the speakers and the microphone at fixed, tested levels before
++    // any stream opens. False if anything is not as expected.
++    static bool prepareCard();
+ 
+   private:
+     PrimaryMixer() : alsa::Mixer(kAlsaCard) {}
+--- a/audio/aidl/default/primary/StreamPrimary.cpp
++++ b/audio/aidl/default/primary/StreamPrimary.cpp
+@@ -40,34 +40,33 @@
+ namespace aidl::android::hardware::audio::core {
+ 
+ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+-    : StreamAlsaMonoPipe(context, metadata, 3 /*readWriteRetries*/),
+-      mIsAsynchronous(!!getContext().getAsyncCallback()),
++    : StreamAlsa(context, metadata, 3 /*readWriteRetries*/),
+       mStubDriver(getContext()) {
+     context->startStreamDataProcessor();
+ }
+ 
+ ::android::status_t StreamPrimary::init(DriverCallbackInterface* callback) {
+     RETURN_STATUS_IF_ERROR(mStubDriver.init(callback));
+-    return StreamAlsaMonoPipe::init(callback);
++    return StreamAlsa::init(callback);
+ }
+ 
+ ::android::status_t StreamPrimary::drain(StreamDescriptor::DrainMode mode) {
+-    return isStubStreamOnWorker() ? mStubDriver.drain(mode) : StreamAlsaMonoPipe::drain(mode);
++    return isStubStreamOnWorker() ? mStubDriver.drain(mode) : StreamAlsa::drain(mode);
+ }
+ 
+ ::android::status_t StreamPrimary::flush() {
+     RETURN_STATUS_IF_ERROR(isStubStreamOnWorker() ? mStubDriver.flush()
+-                                                  : StreamAlsaMonoPipe::flush());
++                                                  : StreamAlsa::flush());
+     // TODO(b/372951987): consider if this needs to be done from 'StreamInWorkerLogic::cycle'.
+     return mIsInput ? standby() : ::android::OK;
+ }
+ 
+ ::android::status_t StreamPrimary::pause() {
+-    return isStubStreamOnWorker() ? mStubDriver.pause() : StreamAlsaMonoPipe::pause();
++    return isStubStreamOnWorker() ? mStubDriver.pause() : StreamAlsa::pause();
+ }
+ 
+ ::android::status_t StreamPrimary::standby() {
+-    return isStubStreamOnWorker() ? mStubDriver.standby() : StreamAlsaMonoPipe::standby();
++    return isStubStreamOnWorker() ? mStubDriver.standby() : StreamAlsa::standby();
+ }
+ 
+ ::android::status_t StreamPrimary::start() {
+@@ -80,16 +79,12 @@
+         mCurrAlsaDeviceId = mAlsaDeviceId;
+     }
+     if (shutdownAlsaStream) {
+-        StreamAlsaMonoPipe::shutdown();  // Close currently opened ALSA devices.
++        StreamAlsa::shutdown();  // Close currently opened ALSA devices.
+     }
+     if (isStub) {
+         return mStubDriver.start();
+     }
+-    RETURN_STATUS_IF_ERROR(StreamAlsaMonoPipe::start());
+-    mStartTimeNs = ::android::uptimeNanos();
+-    mFramesSinceStart = 0;
+-    mSkipNextTransfer = false;
+-    return ::android::OK;
++    return StreamAlsa::start();
+ }
+ 
+ ::android::status_t StreamPrimary::transfer(void* buffer, size_t frameCount,
+@@ -97,37 +92,7 @@
+     if (isStubStreamOnWorker()) {
+         return mStubDriver.transfer(buffer, frameCount, actualFrameCount, latencyMs);
+     }
+-    // This is a workaround for the emulator implementation which has a host-side buffer
+-    // and is not being able to achieve real-time behavior similar to ADSPs (b/302587331).
+-    if (!mSkipNextTransfer) {
+-        RETURN_STATUS_IF_ERROR(
+-                StreamAlsaMonoPipe::transfer(buffer, frameCount, actualFrameCount, latencyMs));
+-    } else {
+-        LOG(DEBUG) << __func__ << ": skipping transfer (" << frameCount << " frames)";
+-        *actualFrameCount = frameCount;
+-        if (mIsInput) memset(buffer, 0, frameCount * mFrameSizeBytes);
+-        mSkipNextTransfer = false;
+-    }
+-    if (!mIsAsynchronous) {
+-        const long bufferDurationUs =
+-                (*actualFrameCount) * MICROS_PER_SECOND / mContext.getSampleRate();
+-        const auto totalDurationUs =
+-                (::android::uptimeNanos() - mStartTimeNs) / NANOS_PER_MICROSECOND;
+-        mFramesSinceStart += *actualFrameCount;
+-        const long totalOffsetUs =
+-                mFramesSinceStart * MICROS_PER_SECOND / mContext.getSampleRate() - totalDurationUs;
+-        LOG(VERBOSE) << __func__ << ": totalOffsetUs " << totalOffsetUs;
+-        if (totalOffsetUs > 0) {
+-            const long sleepTimeUs = std::min(totalOffsetUs, bufferDurationUs);
+-            LOG(VERBOSE) << __func__ << ": sleeping for " << sleepTimeUs << " us";
+-            usleep(sleepTimeUs);
+-        } else {
+-            mSkipNextTransfer = true;
+-        }
+-    } else {
+-        LOG(VERBOSE) << __func__ << ": asynchronous transfer";
+-    }
+-    return ::android::OK;
++    return StreamAlsa::transfer(buffer, frameCount, actualFrameCount, latencyMs);
+ }
+ 
+ ::android::status_t StreamPrimary::refinePosition(StreamDescriptor::Position*) {
+@@ -137,7 +102,7 @@
+ }
+ 
+ void StreamPrimary::shutdown() {
+-    StreamAlsaMonoPipe::shutdown();
++    StreamAlsa::shutdown();
+     mStubDriver.shutdown();
+ }
+ 
+@@ -152,6 +117,9 @@
+         const bool useStubDriver = devices.empty() || useStubStream(mIsInput, devices[0]);
+         std::lock_guard l(mLock);
+         mAlsaDeviceId = useStubDriver ? kStubDeviceId : getCardAndDeviceId(devices);
++        if (mIsInput && mAlsaDeviceId == kDefaultCardAndDeviceId) {
++            mAlsaDeviceId.second = primary::PrimaryMixer::kAlsaCaptureDevice;
++        }
+     }
+     if (!devices.empty()) {
+         auto streamDataProcessor = getContext().getStreamDataProcessor().lock();
+@@ -159,7 +127,7 @@
+             streamDataProcessor->setAudioDevice(devices[0]);
+         }
+     }
+-    return StreamAlsaMonoPipe::setConnectedDevices(devices);
++    return StreamAlsa::setConnectedDevices(devices);
+ }
+ 
+ std::vector<alsa::DeviceProfile> StreamPrimary::getDeviceProfiles() {
+--- a/audio/aidl/default/Android.bp
++++ b/audio/aidl/default/Android.bp
+@@ -101,6 +101,7 @@
+         "audio_policy_capengine_configuration_aidl_default",
+         "audio_policy_configuration_aidl_default",
+         "audio_policy_engine_configuration_aidl_default",
++        "bronco_audio_controls_header",
+     ],
+     export_generated_headers: [
+         "audio_policy_capengine_configuration_aidl_default",

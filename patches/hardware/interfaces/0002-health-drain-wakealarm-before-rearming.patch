@@ -1,0 +1,51 @@
+health: consume wakealarm expirations before resetting the slow timer
+
+timerfd_settime clears unread expirations. Resetting the unplugged timer
+before dispatch made its nonblocking read fail and skipped PeriodicChores.
+Handle the alarm first even when a charger event arrives in the same batch.
+
+--- a/health/utils/libhealthloop/HealthLoop.cpp
++++ b/health/utils/libhealthloop/HealthLoop.cpp
+@@ -24,6 +24,8 @@
+ #include <sys/timerfd.h>
+ #include <unistd.h>  // read()
+ 
++#include <algorithm>
++
+ #include <android-base/logging.h>
+ #include <batteryservice/BatteryService.h>
+ #include <cutils/klog.h>  // KLOG_*()
+@@ -267,13 +269,13 @@
+             break;
+         }
+ 
+-        /*
+-         * Reset slow timer to avoid excessive wakeup on interrupt
+-         * It's assumed periodic_chores_interval_slow means the device being in non-charging state
+-         */
+-        if (nevents > 0 &&
+-            wakealarm_wake_interval_ == healthd_config_.periodic_chores_interval_slow) {
+-            WakeAlarmSetInterval(wakealarm_wake_interval_);
++        // Drain a pending timer before any handler can reprogram it and clear its ticks.
++        for (int n = 0; n < nevents; ++n) {
++            auto* handler = static_cast<EventHandler*>(events[n].data.ptr);
++            if (handler && handler->fd == wakealarm_fd_) {
++                std::rotate(events, events + n, events + n + 1);
++                break;
++            }
+         }
+ 
+         for (int n = 0; n < nevents; ++n) {
+@@ -282,6 +284,12 @@
+                 event_handler->func(event_handler->object, events[n].events);
+             }
+         }
++
++        // Defer the next unplugged wakeup after processing this batch.
++        if (nevents > 0 &&
++            wakealarm_wake_interval_ == healthd_config_.periodic_chores_interval_slow) {
++            WakeAlarmSetInterval(wakealarm_wake_interval_);
++        }
+     }
+ 
+     return;

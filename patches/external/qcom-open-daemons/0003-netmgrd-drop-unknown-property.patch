@@ -1,0 +1,16 @@
+netmgrd: drop a property that Soong does not have
+
+"compile_data" stops the analysis of the whole tree. The test finds its file
+without it, like gnss-hal does.
+
+--- a/daemons/netmgrd/Android.bp
++++ b/daemons/netmgrd/Android.bp
+@@ -27,8 +27,6 @@ rust_binary {
+ rust_test_host {
+     name: "netmgrd-open_test",
+     defaults: ["netmgrd_open_defaults"],
+-    // config.rs tests that the shipped config parses.
+-    compile_data: ["netmgrd-open.conf"],
+     test_options: {
+         unit_test: true,
+     },

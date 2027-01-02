@@ -1,0 +1,23 @@
+# The fingerprint reader under the display. Its app in the secure world
+# (egisfod64) comes with the vendor's library from the phone's own firmware.
+on init
+    exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -d /vendor/lib/modules egis-et528
+
+service vendor.fingerprint-bronco /vendor/bin/hw/android.hardware.biometrics.fingerprint-service.bronco
+    class late_start
+    user system
+    group system drmrpc
+
+# The factory calibration of the sensor. persist is mounted as for the modem:
+# read-only and without journal replay, after modem-up has seen the kernel's
+# write lock on it.
+on property:vendor.bronco.persist=*
+    mkdir /mnt/vendor/fingerprint 0700 system system
+    mkdir /mnt/vendor/persist-egis 0700 root root
+    mount ext4 ${vendor.bronco.persist} /mnt/vendor/persist-egis ro nodev nosuid noexec noload,context=u:object_r:vendor_persist_ro_file:s0
+    copy /mnt/vendor/persist-egis/egis/calibration.bin /mnt/vendor/fingerprint/calibration.bin
+    copy /mnt/vendor/persist-egis/egis/calibration.bin.back /mnt/vendor/fingerprint/calibration.bin.back
+    umount /mnt/vendor/persist-egis
+    chown system system /mnt/vendor/fingerprint/calibration.bin
+    chown system system /mnt/vendor/fingerprint/calibration.bin.back
+    setprop vendor.fingerprint.calibration 1

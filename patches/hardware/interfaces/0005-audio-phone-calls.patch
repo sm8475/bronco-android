@@ -1,0 +1,501 @@
+audio: run the sound of phone calls
+
+The audio DSP carries a call between the modem and the codecs. Start its graphs with
+the call mode, set the levels for the earpiece, and pass volume and mute to the DSP.
+
+diff --git a/audio/aidl/default/Android.bp b/audio/aidl/default/Android.bp
+index cbb314d..5af42b5 100644
+--- a/audio/aidl/default/Android.bp
++++ b/audio/aidl/default/Android.bp
+@@ -77,6 +77,7 @@ cc_library {
+         "deprecated/StreamSwitcher.cpp",
+         "primary/PrimaryMixer.cpp",
+         "primary/StreamPrimary.cpp",
++        "primary/VoiceCall.cpp",
+         "r_submix/ModuleRemoteSubmix.cpp",
+         "r_submix/SubmixRoute.cpp",
+         "r_submix/StreamRemoteSubmix.cpp",
+diff --git a/audio/aidl/default/Module.cpp b/audio/aidl/default/Module.cpp
+index d53d643..beea341 100644
+--- a/audio/aidl/default/Module.cpp
++++ b/audio/aidl/default/Module.cpp
+@@ -1187,12 +1187,20 @@ ndk::ScopedAStatus Module::setAudioPatch(const AudioPatch& in_requested, AudioPa
+     std::vector<AudioPortConfig*>& mixPortConfigs =
+             sources[0]->ext.getTag() == AudioPortExt::mix ? sources : sinks;
+     for (auto mix : mixPortConfigs) {
+-        sampleRates.emplace(mix->sampleRate.value().value, mix);
++        if (mix->ext.getTag() == AudioPortExt::mix) {
++            sampleRates.emplace(mix->sampleRate.value().value, mix);
++        }
+     }
+     *_aidl_return = in_requested;
++    // A patch between two devices has no stream, so it has no buffer.
++    int32_t latencyMs = 0;
++    _aidl_return->minimumStreamBufferSizeFrames = 0;
+     auto maxSampleRateIt = std::max_element(sampleRates.begin(), sampleRates.end());
+-    const int32_t latencyMs = getNominalLatencyMs(*(maxSampleRateIt->second));
+-    if (!calculateBufferSizeFrames(
++    if (maxSampleRateIt != sampleRates.end()) {
++        latencyMs = getNominalLatencyMs(*(maxSampleRateIt->second));
++    }
++    if (maxSampleRateIt != sampleRates.end() &&
++        !calculateBufferSizeFrames(
+                  maxSampleRateIt->second->format.value(), maxSampleRateIt->second->flags.value(),
+                  latencyMs, maxSampleRateIt->first, &_aidl_return->minimumStreamBufferSizeFrames)
+                  .isOk()) {
+@@ -1226,6 +1234,7 @@ ndk::ScopedAStatus Module::setAudioPatch(const AudioPatch& in_requested, AudioPa
+ 
+     LOG(DEBUG) << __func__ << ": " << mType << ": " << (oldPatch.id == 0 ? "created" : "updated")
+                << " patch " << _aidl_return->toString();
++    onAudioPatchesChanged();
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+@@ -1472,6 +1481,7 @@ ndk::ScopedAStatus Module::resetAudioPatch(int32_t in_patchId) {
+         }
+         patches.erase(patchIt);
+         LOG(DEBUG) << __func__ << ": " << mType << ": erased patch " << in_patchId;
++        onAudioPatchesChanged();
+         return ndk::ScopedAStatus::ok();
+     }
+     LOG(ERROR) << __func__ << ": " << mType << ": patch id " << in_patchId << " not found";
+diff --git a/audio/aidl/default/ModulePrimary.cpp b/audio/aidl/default/ModulePrimary.cpp
+index 83e76e4..3606c85 100644
+--- a/audio/aidl/default/ModulePrimary.cpp
++++ b/audio/aidl/default/ModulePrimary.cpp
+@@ -27,14 +27,17 @@
+ #include "core-impl/StreamPrimary.h"
+ #include "core-impl/StreamStub.h"
+ #include "core-impl/Telephony.h"
++#include "primary/VoiceCall.h"
+ 
+ using aidl::android::hardware::audio::common::areAllBitPositionFlagsSet;
+ using aidl::android::hardware::audio::common::hasMmapFlag;
+ using aidl::android::hardware::audio::common::SinkMetadata;
+ using aidl::android::hardware::audio::common::SourceMetadata;
+ using aidl::android::hardware::audio::core::StreamDescriptor;
++using aidl::android::media::audio::common::AudioDeviceType;
+ using aidl::android::media::audio::common::AudioInputFlags;
+ using aidl::android::media::audio::common::AudioIoFlags;
++using aidl::android::media::audio::common::AudioMode;
+ using aidl::android::media::audio::common::AudioOffloadInfo;
+ using aidl::android::media::audio::common::AudioOutputFlags;
+ using aidl::android::media::audio::common::AudioPort;
+@@ -175,4 +178,49 @@ ndk::ScopedAStatus ModulePrimary::getFlushFromFrameSupport(const AudioPortConfig
+     return ndk::ScopedAStatus::ok();
+ }
+ 
++ndk::ScopedAStatus ModulePrimary::setMicMute(bool in_mute) {
++    RETURN_STATUS_IF_ERROR(Module::setMicMute(in_mute));
++    primary::VoiceCall::getInstance().setMicMute(in_mute);
++    return ndk::ScopedAStatus::ok();
++}
++
++ndk::ScopedAStatus ModulePrimary::updateAudioMode(AudioMode in_mode) {
++    RETURN_STATUS_IF_ERROR(Module::updateAudioMode(in_mode));
++    primary::VoiceCall::getInstance().setInCall(in_mode == AudioMode::IN_CALL);
++    return ndk::ScopedAStatus::ok();
++}
++
++void ModulePrimary::onAudioPatchesChanged() {
++    using Output = primary::VoiceCall::Output;
++    auto& config = getConfig();
++    auto hasDevice = [&](const std::vector<int32_t>& portConfigIds, AudioDeviceType type) {
++        return std::any_of(portConfigIds.begin(), portConfigIds.end(), [&](int32_t id) {
++            auto it = findById<AudioPortConfig>(config.portConfigs, id);
++            return it != config.portConfigs.end() &&
++                   it->ext.getTag() == AudioPortExt::Tag::device &&
++                   it->ext.get<AudioPortExt::Tag::device>().device.type.type == type;
++        });
++    };
++    // The call decides about the levels, otherwise the media stream.
++    Output call = Output::UNCHANGED, media = Output::UNCHANGED;
++    bool send = false;
++    for (const auto& patch : config.patches) {
++        const Output output =
++                hasDevice(patch.sinkPortConfigIds, AudioDeviceType::OUT_SPEAKER_EARPIECE)
++                        ? Output::EARPIECE
++                : hasDevice(patch.sinkPortConfigIds, AudioDeviceType::OUT_SPEAKER)
++                        ? Output::SPEAKER
++                        : Output::UNCHANGED;
++        if (hasDevice(patch.sourcePortConfigIds, AudioDeviceType::IN_TELEPHONY_RX)) {
++            call = output;
++        } else if (output != Output::UNCHANGED) {
++            media = output;
++        }
++        send |= hasDevice(patch.sourcePortConfigIds, AudioDeviceType::IN_MICROPHONE) &&
++                hasDevice(patch.sinkPortConfigIds, AudioDeviceType::OUT_TELEPHONY_TX);
++    }
++    const bool receive = call != Output::UNCHANGED;
++    primary::VoiceCall::getInstance().setRoute(receive ? call : media, receive && send);
++}
++
+ }  // namespace aidl::android::hardware::audio::core
+diff --git a/audio/aidl/default/Telephony.cpp b/audio/aidl/default/Telephony.cpp
+index f13b326..f3f38ac 100644
+--- a/audio/aidl/default/Telephony.cpp
++++ b/audio/aidl/default/Telephony.cpp
+@@ -21,6 +21,7 @@
+ #include <Utils.h>
+ 
+ #include "core-impl/Telephony.h"
++#include "primary/VoiceCall.h"
+ 
+ using aidl::android::hardware::audio::common::isValidAudioMode;
+ using aidl::android::media::audio::common::AudioMode;
+@@ -66,6 +67,7 @@ ndk::ScopedAStatus Telephony::setTelecomConfig(const TelecomConfig& in_config,
+     }
+     if (in_config.voiceVolume.has_value()) {
+         mTelecomConfig.voiceVolume = in_config.voiceVolume;
++        primary::VoiceCall::getInstance().setVolume(in_config.voiceVolume.value().value);
+     }
+     if (in_config.ttyMode != TelecomConfig::TtyMode::UNSPECIFIED) {
+         mTelecomConfig.ttyMode = in_config.ttyMode;
+diff --git a/audio/aidl/default/include/core-impl/Module.h b/audio/aidl/default/include/core-impl/Module.h
+index 7c3f0a0..5b97aca 100644
+--- a/audio/aidl/default/include/core-impl/Module.h
++++ b/audio/aidl/default/include/core-impl/Module.h
+@@ -206,6 +206,8 @@ class Module : public BnModule {
+             const ::aidl::android::media::audio::common::AudioPort& audioPort, bool connected);
+     virtual void onPrepareToDisconnectExternalDevice(
+             const ::aidl::android::media::audio::common::AudioPort& audioPort);
++    // Called after a patch was set or reset.
++    virtual void onAudioPatchesChanged() {}
+     virtual ndk::ScopedAStatus onMasterMuteChanged(bool mute);
+     virtual ndk::ScopedAStatus onMasterVolumeChanged(float volume);
+     virtual std::vector<::aidl::android::media::audio::common::MicrophoneInfo> getMicrophoneInfos();
+diff --git a/audio/aidl/default/include/core-impl/ModulePrimary.h b/audio/aidl/default/include/core-impl/ModulePrimary.h
+index 0d2bf67..b1613c7 100644
+--- a/audio/aidl/default/include/core-impl/ModulePrimary.h
++++ b/audio/aidl/default/include/core-impl/ModulePrimary.h
+@@ -29,6 +29,10 @@ class ModulePrimary final : public Module {
+             const ::aidl::android::media::audio::common::AudioPortConfig& in_config,
+             ::aidl::android::media::audio::common::FlushFromFrameSupport* _aidl_return) override;
+ 
++    ndk::ScopedAStatus setMicMute(bool in_mute) override;
++    ndk::ScopedAStatus updateAudioMode(
++            ::aidl::android::media::audio::common::AudioMode in_mode) override;
++
+   protected:
+     ndk::ScopedAStatus getTelephony(std::shared_ptr<ITelephony>* _aidl_return) override;
+ 
+@@ -52,6 +56,7 @@ class ModulePrimary final : public Module {
+             int32_t bufferSizeFrames, int32_t frameSizeBytes, MmapBufferDescriptor* desc) override;
+     int32_t getNominalLatencyMs(
+             const ::aidl::android::media::audio::common::AudioPortConfig& portConfig) override;
++    void onAudioPatchesChanged() override;
+ 
+   private:
+     ChildInterface<ITelephony> mTelephony;
+diff --git a/audio/aidl/default/primary/PrimaryMixer.cpp b/audio/aidl/default/primary/PrimaryMixer.cpp
+index c342685..d83f077 100644
+--- a/audio/aidl/default/primary/PrimaryMixer.cpp
++++ b/audio/aidl/default/primary/PrimaryMixer.cpp
+@@ -17,6 +17,7 @@
+ #define LOG_TAG "AHAL_PrimaryMixer"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <iterator>
+ 
+ #include <Log.h>
+@@ -113,6 +114,26 @@ static bool loadSpeakerCalibration(struct mixer* mixer) {
+     return true;
+ }
+ 
++static std::atomic_bool gCalibrated = false;
++
++static bool setOnCard(const std::string& name, const std::string& value) {
++    std::unique_ptr<struct mixer, decltype(&mixer_close)> mixer(mixer_open(PrimaryMixer::kAlsaCard),
++                                                                mixer_close);
++    return mixer != nullptr && setControl(mixer.get(), name, value, gCalibrated);
++}
++
++// static
++bool PrimaryMixer::set(const std::string& name, int value) {
++    return setOnCard(name, std::to_string(value));
++}
++
++// static
++bool PrimaryMixer::reset(const std::string& name) {
++    const auto it = std::find_if(std::begin(kBroncoControls), std::end(kBroncoControls),
++                                 [&](const auto& control) { return name == control.first; });
++    return it != std::end(kBroncoControls) && setOnCard(name, it->second);
++}
++
+ // static
+ bool PrimaryMixer::prepareCard() {
+     if (::android::base::GetProperty("vendor.audio.card", "") != "ready") return false;
+@@ -135,6 +156,7 @@ bool PrimaryMixer::prepareCard() {
+         }
+     }
+     const bool calibrated = loadSpeakerCalibration(mixer.get());
++    gCalibrated = calibrated;
+     for (const auto& [name, value] : kBroncoControls) {
+         if (!setControl(mixer.get(), name, value, calibrated)) {
+             // Leave the amplifiers disconnected.
+diff --git a/audio/aidl/default/primary/PrimaryMixer.h b/audio/aidl/default/primary/PrimaryMixer.h
+index 8733acd..3e25350 100644
+--- a/audio/aidl/default/primary/PrimaryMixer.h
++++ b/audio/aidl/default/primary/PrimaryMixer.h
+@@ -16,6 +16,8 @@
+ 
+ #pragma once
+ 
++#include <string>
++
+ #include "alsa/Mixer.h"
+ 
+ namespace aidl::android::hardware::audio::core::primary {
+@@ -32,6 +34,9 @@ class PrimaryMixer : public alsa::Mixer {
+     // Connect the speakers and the microphone at fixed, tested levels before
+     // any stream opens. False if anything is not as expected.
+     static bool prepareCard();
++    // Set a control while the card is in use, or back to its value from prepareCard.
++    static bool set(const std::string& name, int value);
++    static bool reset(const std::string& name);
+ 
+   private:
+     PrimaryMixer() : alsa::Mixer(kAlsaCard) {}
+diff --git a/audio/aidl/default/primary/VoiceCall.cpp b/audio/aidl/default/primary/VoiceCall.cpp
+new file mode 100644
+index 0000000..c726958
+--- /dev/null
++++ b/audio/aidl/default/primary/VoiceCall.cpp
+@@ -0,0 +1,167 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#define LOG_TAG "AHAL_VoiceCall"
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <vector>
++
++#include <Log.h>
++
++#include "PrimaryMixer.h"
++#include "VoiceCall.h"
++
++namespace aidl::android::hardware::audio::core::primary {
++
++static constexpr unsigned int kReceiveDevice = 4;
++static constexpr unsigned int kSendDevice = 5;
++static constexpr char kReceiveSwitch[] = "WSA_CODEC_DMA_RX_0 Audio Mixer MultiMedia5";
++static constexpr char kSendSwitch[] = "MultiMedia6 Mixer TX_CODEC_DMA_TX_3";
++static constexpr char kReceiveVolume[] = "voice.41d4 Voice Call Playback Volume";
++static constexpr char kSendVolume[] = "voice.455e Voice Call Capture Volume";
++static constexpr char kMicrophone[] = "ADC1 Volume";
++static constexpr char kEarpieceAmplifier[] = "SpkrLeft PA Volume";
++static constexpr char kEarpieceLevel[] = "WSA_RX0 Digital Volume";
++static constexpr char kOtherSpeakerLevel[] = "WSA_RX1 Digital Volume";
++static constexpr int kUnityGain = 8192;  // Q13
++static constexpr float kVolumeRangeDb = 21;
++
++// static
++VoiceCall& VoiceCall::getInstance() {
++    static VoiceCall gInstance;
++    return gInstance;
++}
++
++void VoiceCall::setInCall(bool inCall) {
++    std::lock_guard l(mLock);
++    mInCall = inCall;
++    update();
++}
++
++void VoiceCall::setRoute(Output output, bool connected) {
++    std::lock_guard l(mLock);
++    mConnected = connected;
++    if (output != Output::UNCHANGED && output != mOutput) {
++        mOutput = output;
++        applyOutput();
++    }
++    update();
++}
++
++void VoiceCall::setVolume(float volume) {
++    std::lock_guard l(mLock);
++    mVolume = volume;
++    applyGains();
++}
++
++void VoiceCall::setMicMute(bool mute) {
++    std::lock_guard l(mLock);
++    mMicMute = mute;
++    applyGains();
++}
++
++void VoiceCall::update() {
++    if (!mInCall) {
++        stop();
++    } else if (mConnected && mReceive == nullptr) {
++        if (!start()) stop();
++    } else {
++        applyGains();
++    }
++}
++
++bool VoiceCall::start() {
++    struct pcm_config config = {};
++    config.channels = 2;
++    config.rate = 48000;
++    config.format = PCM_FORMAT_S16_LE;
++    config.period_size = 1920;
++    config.period_count = 4;
++    config.start_threshold = config.period_size * config.period_count;
++    config.stop_threshold = std::numeric_limits<int>::max();
++
++    if (!PrimaryMixer::set(kReceiveSwitch, 1) || !PrimaryMixer::set(kSendSwitch, 1) ||
++        !PrimaryMixer::set(kMicrophone, 12)) {
++        return false;
++    }
++    // The DSP takes the settings of the microphone side only before the other side
++    // opens the session. The microphone side then starts last.
++    mSend.reset(pcm_open(PrimaryMixer::kAlsaCard, kSendDevice, PCM_IN, &config));
++    if (!pcm_is_ready(mSend.get())) {
++        LOG(ERROR) << __func__ << ": microphone side: " << pcm_get_error(mSend.get());
++        return false;
++    }
++    mReceive.reset(pcm_open(PrimaryMixer::kAlsaCard, kReceiveDevice, PCM_OUT, &config));
++    if (!pcm_is_ready(mReceive.get())) {
++        LOG(ERROR) << __func__ << ": speaker side: " << pcm_get_error(mReceive.get());
++        return false;
++    }
++    applyGains();
++    // ALSA does not start an empty playback buffer. Nothing reads this silence.
++    const std::vector<int16_t> silence(config.period_size * config.channels);
++    if (pcm_prepare(mReceive.get()) != 0 ||
++        pcm_writei(mReceive.get(), silence.data(), config.period_size) !=
++                static_cast<int>(config.period_size) ||
++        pcm_start(mReceive.get()) != 0) {
++        LOG(ERROR) << __func__ << ": speaker side: " << pcm_get_error(mReceive.get());
++        return false;
++    }
++    if (pcm_prepare(mSend.get()) != 0 || pcm_start(mSend.get()) != 0) {
++        LOG(ERROR) << __func__ << ": microphone side: " << pcm_get_error(mSend.get());
++        return false;
++    }
++    LOG(INFO) << __func__ << ": call sound runs";
++    return true;
++}
++
++void VoiceCall::stop() {
++    if (mSend == nullptr && mReceive == nullptr) return;
++    mSend.reset();
++    mReceive.reset();
++    PrimaryMixer::set(kSendSwitch, 0);
++    PrimaryMixer::set(kReceiveSwitch, 0);
++    PrimaryMixer::reset(kMicrophone);
++    LOG(INFO) << __func__ << ": call sound stopped";
++}
++
++// The levels at the ear are Motorola's for calls: only the upper speaker, and its
++// amplifier at 0 dB before its level goes up.
++void VoiceCall::applyOutput() {
++    if (mOutput == Output::EARPIECE) {
++        if (PrimaryMixer::set(kOtherSpeakerLevel, 0) && PrimaryMixer::set(kEarpieceAmplifier, 17) &&
++            PrimaryMixer::set(kEarpieceLevel, 84)) {
++            return;
++        }
++        LOG(ERROR) << __func__ << ": no safe level for the earpiece, silent";
++        PrimaryMixer::set(kEarpieceLevel, 0);
++    } else if (PrimaryMixer::reset(kEarpieceLevel)) {
++        PrimaryMixer::reset(kEarpieceAmplifier);
++        PrimaryMixer::reset(kOtherSpeakerLevel);
++    }
++}
++
++void VoiceCall::applyGains() {
++    if (mReceive == nullptr) return;
++    const float db = kVolumeRangeDb * (std::clamp(mVolume, 0.0f, 1.0f) - 1);
++    const bool audible = mConnected && mVolume > 0;
++    PrimaryMixer::set(kReceiveVolume,
++                      audible ? static_cast<int>(kUnityGain * std::pow(10.0f, db / 20)) : 0);
++    PrimaryMixer::set(kSendVolume, mConnected && !mMicMute ? kUnityGain : 0);
++}
++
++}  // namespace aidl::android::hardware::audio::core::primary
+diff --git a/audio/aidl/default/primary/VoiceCall.h b/audio/aidl/default/primary/VoiceCall.h
+new file mode 100644
+index 0000000..397e57f
+--- /dev/null
++++ b/audio/aidl/default/primary/VoiceCall.h
+@@ -0,0 +1,63 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <memory>
++#include <mutex>
++
++#include <android-base/thread_annotations.h>
++#include <tinyalsa/pcm.h>
++
++namespace aidl::android::hardware::audio::core::primary {
++
++// The sound of a phone call runs between the modem and the codecs inside the audio
++// DSP. Two PCMs without data start and stop it.
++class VoiceCall {
++  public:
++    enum class Output { UNCHANGED, EARPIECE, SPEAKER };
++
++    static VoiceCall& getInstance();
++
++    // The modem can crash if the graphs close or open again during a call. So they run
++    // until the call mode ends, and a change of the devices only changes the levels.
++    void setInCall(bool inCall);
++    // Where sound plays now, and whether the call is connected to the devices.
++    void setRoute(Output output, bool connected);
++    void setVolume(float volume);
++    void setMicMute(bool mute);
++
++  private:
++    using Pcm = std::unique_ptr<struct pcm, int (*)(struct pcm*)>;
++
++    VoiceCall() = default;
++    void update() REQUIRES(mLock);
++    bool start() REQUIRES(mLock);
++    void stop() REQUIRES(mLock);
++    void applyOutput() REQUIRES(mLock);
++    void applyGains() REQUIRES(mLock);
++
++    std::mutex mLock;
++    bool mInCall GUARDED_BY(mLock) = false;
++    bool mConnected GUARDED_BY(mLock) = false;
++    bool mMicMute GUARDED_BY(mLock) = false;
++    float mVolume GUARDED_BY(mLock) = 1.0f;
++    Output mOutput GUARDED_BY(mLock) = Output::SPEAKER;
++    Pcm mReceive GUARDED_BY(mLock) = Pcm(nullptr, pcm_close);
++    Pcm mSend GUARDED_BY(mLock) = Pcm(nullptr, pcm_close);
++};
++
++}  // namespace aidl::android::hardware::audio::core::primary

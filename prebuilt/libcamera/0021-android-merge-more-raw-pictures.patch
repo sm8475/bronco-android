@@ -1,0 +1,35 @@
+Subject: [PATCH] android: merge more raw pictures
+
+Up to 8 with some light and 12 in the dark. Each takes 16 MB and about 50 ms.
+
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index 272522f..8d6c9ec 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -53,6 +53,9 @@ namespace {
+ /* Pictures to keep for a photo that may come next */
+ constexpr unsigned int kKeep = 4;
+ constexpr unsigned int kKeepDim = 7;
++/* Raw ones are smaller and quicker to merge. */
++constexpr unsigned int kKeepRaw = 7;
++constexpr unsigned int kKeepRawDim = 11;
+ /* Those of the whole sensor take 200 MB each. */
+ constexpr unsigned int kKeepFull = 3;
+ constexpr unsigned int kKeepFullDim = 5;
+@@ -613,7 +616,7 @@ void CameraDevice::addSource(CameraConfiguration *config, const Size &size) cons
+ 	raw.pixelFormat = capabilities_.rawFormat();
+ 	raw.size = capabilities_.rawSize();
+ 	/* Apps get as many. Otherwise count those that are kept for photos. */
+-	raw.bufferCount = source.bufferCount + (appHasRaw_ ? 0 : kKeepDim);
++	raw.bufferCount = source.bufferCount + (appHasRaw_ ? 0 : kKeepRawDim);
+ 	config->addConfiguration(raw);
+ }
+ 
+@@ -2022,6 +2025,7 @@ void CameraDevice::keepSource(Camera3RequestDescriptor *descriptor)
+ 
+ 	recentSources_.push_back({ raw ? descriptor->rawBuffer_ : descriptor->sourceBuffer_, exposure, flash, focus });
+ 	const unsigned int keep = full ? kMostFull
++				: raw ? (gain < kDimGain ? kKeepRaw : kKeepRawDim)
+ 				: gain < kDimGain ? kKeep : kKeepDim;
+ 	while (recentSources_.size() > keep)
+ 		recentSources_.pop_front();

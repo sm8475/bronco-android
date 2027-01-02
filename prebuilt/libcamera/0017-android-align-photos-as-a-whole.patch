@@ -1,0 +1,213 @@
+Subject: [PATCH] android: align photos by the motion of the whole picture
+
+Parts without detail follow the motion that the parts with detail agree on,
+instead of matching noise.
+
+diff --git a/src/android/jpeg/raw_align.cpp b/src/android/jpeg/raw_align.cpp
+index 84249c2..34d5e84 100644
+--- a/src/android/jpeg/raw_align.cpp
++++ b/src/android/jpeg/raw_align.cpp
+@@ -132,19 +132,114 @@ std::vector<float> RawAligner::find(const uint8_t *raw, float scale) const
+ 		}
+ 	}
+ 
+-	std::vector<float> motion(static_cast<size_t>(columns_) * rows_ * 2);
++	std::vector<Motion> tiles(static_cast<size_t>(columns_) * rows_);
+ 	parallelRows(rows_, [&](unsigned int first, unsigned int last) {
+ 		for (int y = first; y < static_cast<int>(last); y++)
+ 			for (int x = 0; x < columns_; x++)
+-				findTile(other, x, y, wholeX, wholeY,
+-					 &motion[(static_cast<size_t>(y) * columns_ + x) * 2]);
++				tiles[static_cast<size_t>(y) * columns_ + x] =
++					findTile(other, x, y, wholeX, wholeY);
+ 	});
++	followWhole(other, tiles);
+ 
++	std::vector<float> motion(tiles.size() * 2);
++	for (size_t i = 0; i < tiles.size(); i++) {
++		motion[2 * i] = 2 * tiles[i].x;
++		motion[2 * i + 1] = 2 * tiles[i].y;
++	}
+ 	return motion;
+ }
+ 
+-void RawAligner::findTile(const Pyramid &other, int column, int row, int wholeX, int wholeY,
+-			  float *motion) const
++/*
++ * A shaking hand moves and turns the whole picture. The tiles with clear detail
++ * tell how. The others would follow noise, or the wrong one of many stripes.
++ */
++void RawAligner::followWhole(const Pyramid &other, std::vector<Motion> &tiles) const
++{
++	std::vector<float> xs, ys;
++	for (const Motion &tile : tiles) {
++		if (tile.sure > 0.5f) {
++			xs.push_back(tile.x);
++			ys.push_back(tile.y);
++		}
++	}
++	if (xs.size() < 4)
++		return;
++	auto median = [](std::vector<float> &v) {
++		std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
++		return v[v.size() / 2];
++	};
++
++	/* Motion = value in the middle + slopes over the position from -1 to 1 */
++	std::array<float, 3> wholeX{ median(xs), 0, 0 }, wholeY{ median(ys), 0, 0 };
++	auto place = [&](size_t i) {
++		return std::array<double, 3>{ 1.0,
++					      2.0 * (i % columns_) / std::max(columns_ - 1, 1) - 1,
++					      2.0 * (i / columns_) / std::max(rows_ - 1, 1) - 1 };
++	};
++	auto at = [](const std::array<float, 3> &m, const std::array<double, 3> &p) {
++		return static_cast<float>(m[0] + m[1] * p[1] + m[2] * p[2]);
++	};
++	for (unsigned int round = 0; round < 6; round++) {
++		double a[3][3] = {}, bx[3] = {}, by[3] = {};
++		for (size_t i = 0; i < tiles.size(); i++) {
++			const Motion &tile = tiles[i];
++			const auto p = place(i);
++			const float x = tile.x - at(wholeX, p), y = tile.y - at(wholeY, p);
++			const double weight = tile.sure / (1.0 + 4.0 * (x * x + y * y));
++			for (int j = 0; j < 3; j++) {
++				for (int k = 0; k < 3; k++)
++					a[j][k] += weight * p[j] * p[k];
++				bx[j] += weight * p[j] * tile.x;
++				by[j] += weight * p[j] * tile.y;
++			}
++		}
++		/* Without detail all over the picture there is no telling the slopes. */
++		a[1][1] += 2;
++		a[2][2] += 2;
++
++		auto determinant = [](const double (&m)[3][3]) {
++			return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
++			       m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
++			       m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
++		};
++		const double all = determinant(a);
++		if (all < 1e-6)
++			return;
++		auto solve = [&](const double (&b)[3]) {
++			std::array<float, 3> out;
++			for (int k = 0; k < 3; k++) {
++				double m[3][3];
++				for (int i = 0; i < 3; i++)
++					for (int j = 0; j < 3; j++)
++						m[i][j] = j == k ? b[i] : a[i][j];
++				out[k] = determinant(m) / all;
++			}
++			return out;
++		};
++		wholeX = solve(bx);
++		wholeY = solve(by);
++	}
++
++	parallelRows(rows_, [&](unsigned int first, unsigned int last) {
++		for (size_t i = static_cast<size_t>(first) * columns_; i < static_cast<size_t>(last) * columns_; i++) {
++			const auto p = place(i);
++			const int left = i % columns_ * kStep + (kStep - kTile) / 2;
++			const int top = i / columns_ * kStep + (kStep - kTile) / 2;
++			const Motion together = refine(other, left, top, { at(wholeX, p), at(wholeY, p) }, true);
++			auto cost = [&](const Motion &m) {
++				return difference(base_.half, other.half, left, top, kTile, kTile,
++						  std::lround(m.x), std::lround(m.y), 2);
++			};
++			/* Only what moves on its own fits clearly better elsewhere. */
++			const unsigned int own = cost(tiles[i]), joint = cost(together);
++			if (joint != ~0U && (own == ~0U || own * 1.12f + 64 > joint))
++				tiles[i] = together;
++		}
++	});
++}
++
++RawAligner::Motion RawAligner::findTile(const Pyramid &other, int column, int row,
++					int wholeX, int wholeY) const
+ {
+ 	const int left = column * kStep + (kStep - kTile) / 2;
+ 	const int top = row * kStep + (kStep - kTile) / 2;
+@@ -185,13 +280,26 @@ void RawAligner::findTile(const Pyramid &other, int column, int row, int wholeX,
+ 		}
+ 	}
+ 
+-	/* The rest follows from the slopes and the difference that remains. */
+-	const int x0 = std::max({ left, 1, 1 - dx });
+-	const int x1 = std::min({ left + kTile, a.width - 1, b.width - 2 - dx });
+-	const int y0 = std::max({ top, 1, 1 - dy });
+-	const int y1 = std::min({ top + kTile, a.height - 1, b.height - 2 - dy });
+-	float partX = 0, partY = 0;
+-	for (unsigned int i = 0; i < 3 && x1 - x0 > 16 && y1 - y0 > 16; i++) {
++	return refine(other, left, top, { static_cast<float>(dx), static_cast<float>(dy) }, false);
++}
++
++/*
++ * The rest of the motion follows from the slopes and the difference that remains.
++ * HOLD keeps it at FROM where there is no detail.
++ */
++RawAligner::Motion RawAligner::refine(const Pyramid &other, int left, int top, Motion from,
++				      bool hold) const
++{
++	const Plane &a = base_.half;
++	const Plane &b = other.half;
++	const int dx = std::floor(from.x), dy = std::floor(from.y);
++	const float fromX = from.x - dx, fromY = from.y - dy;
++	const int x0 = std::max({ left, 1, 2 - dx });
++	const int x1 = std::min({ left + kTile, a.width - 1, b.width - 3 - dx });
++	const int y0 = std::max({ top, 1, 2 - dy });
++	const int y1 = std::min({ top + kTile, a.height - 1, b.height - 3 - dy });
++	float partX = fromX, partY = fromY, sure = 0;
++	for (unsigned int i = 0; i < 4 && x1 - x0 > 16 && y1 - y0 > 16; i++) {
+ 		const int wx = std::floor(partX), wy = std::floor(partY);
+ 		const float fx = partX - wx, fy = partY - wy;
+ 		const float k0 = (1 - fx) * (1 - fy), k1 = fx * (1 - fy);
+@@ -220,17 +328,22 @@ void RawAligner::findTile(const Pyramid &other, int column, int row, int wholeX,
+ 		}
+ 
+ 		const float keep = kNoiseSlope * (x1 - x0) * (y1 - y0) / 2;
++		const float weakest = (xx + yy) / 2 - std::sqrt((xx - yy) * (xx - yy) / 4 + xy * xy);
++		sure = weakest / (weakest + 2 * keep);
++		if (hold) {
++			xt += keep * (partX - fromX);
++			yt += keep * (partY - fromY);
++		}
+ 		xx += keep;
+ 		yy += keep;
+ 		const float scale = 1.0f / (xx * yy - xy * xy);
+ 		const float stepX = (xy * yt - yy * xt) * scale;
+ 		const float stepY = (xy * xt - xx * yt) * scale;
+-		partX = std::clamp(partX + stepX, -0.99f, 0.99f);
+-		partY = std::clamp(partY + stepY, -0.99f, 0.99f);
++		partX = std::clamp(partX + stepX, fromX - 0.99f, fromX + 0.99f);
++		partY = std::clamp(partY + stepY, fromY - 0.99f, fromY + 0.99f);
+ 		if (stepX * stepX + stepY * stepY < 0.0004f)
+ 			break;
+ 	}
+ 
+-	motion[0] = 2 * (dx + partX);
+-	motion[1] = 2 * (dy + partY);
++	return { dx + partX, dy + partY, sure };
+ }
+diff --git a/src/android/jpeg/raw_align.h b/src/android/jpeg/raw_align.h
+index f0d096a..fd9ef7c 100644
+--- a/src/android/jpeg/raw_align.h
++++ b/src/android/jpeg/raw_align.h
+@@ -46,8 +46,16 @@ private:
+ 				       int width, int height, int dx, int dy, int step);
+ 
+ 	Pyramid pyramid(const uint8_t *raw, float scale) const;
+-	void findTile(const Pyramid &other, int column, int row, int wholeX, int wholeY,
+-		      float *motion) const;
++	/* Motion in pixels of half size, and how sure it is, from 0 to 1 */
++	struct Motion {
++		float x = 0;
++		float y = 0;
++		float sure = 0;
++	};
++
++	Motion findTile(const Pyramid &other, int column, int row, int wholeX, int wholeY) const;
++	Motion refine(const Pyramid &other, int left, int top, Motion from, bool hold) const;
++	void followWhole(const Pyramid &other, std::vector<Motion> &tiles) const;
+ 
+ 	int width_;
+ 	int height_;

@@ -1,0 +1,270 @@
+Subject: [PATCH] softisp: af: calm focus for videos
+
+Android has a focus mode of its own for videos, which asks for slow movements
+that do not overshoot. We treated it like the one for photos.
+
+With the speed "normal" the lens glides to where the phase shows, waits a little
+longer before it leaves a place, and does not scan while the picture is in
+focus. Photos use the speed "fast", which is what we had.
+
+Also offer that mode in the template for videos, as Android requires, and
+compare the phase with narrower numbers, which gives the same result in less
+time.
+---
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index b9adf42..8973a4b 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -1945,8 +1945,8 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplateVideo() const
+ 		return nullptr;
+ 
+ 	/*
+-	 * The video template requires a fixed FPS range. Everything else
+-	 * stays the same as the preview template.
++	 * The video template requires a fixed FPS range and its own focus mode.
++	 * Everything else stays the same as the preview template.
+ 	 */
+ 	camera_metadata_ro_entry_t entry;
+ 	staticMetadata_->getEntry(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
+@@ -1959,5 +1959,10 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplateVideo() const
+ 	previewTemplate->updateEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
+ 				     entry.data.i32 + 2, 2);
+ 
++	if (hasAutoFocus()) {
++		const uint8_t afMode = ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO;
++		previewTemplate->updateEntry(ANDROID_CONTROL_AF_MODE, afMode);
++	}
++
+ 	return previewTemplate;
+ }
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index 8450e2c..ac6d793 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -1249,6 +1249,11 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ 				     : mode == ANDROID_CONTROL_AF_MODE_AUTO
+ 					     ? controls::AfModeAuto
+ 					     : controls::AfModeContinuous);
++			/* Videos need slow movements that do not overshoot. */
++			controls.set(controls::AfSpeed,
++				     mode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO
++					     ? controls::AfSpeedNormal
++					     : controls::AfSpeedFast);
+ 		}
+ 
+ 		if (settings.getEntry(ANDROID_CONTROL_AF_TRIGGER, &entry)) {
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index 7871154..3f5928e 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -55,6 +55,10 @@ constexpr double kPhaseFar = 0.05;
+ constexpr unsigned int kPhaseRest = 15;
+ /* Go this much of the way. The rest is measured better from there. */
+ constexpr double kPhaseShare = 0.9;
++/* The same as kPhaseAway for videos, where a needless move is worse than a late one */
++constexpr unsigned int kPhaseAwaySmooth = 10;
++/* In videos the lens takes this many frames for the whole range. */
++constexpr int kGlideFrames = 40;
+ 
+ /* The lens moves once in this many frames. */
+ constexpr uint32_t kStepFrames = 2;
+@@ -107,6 +111,7 @@ int Af::init(IPAContext &context, const ValueNode &tuningData)
+ {
+ 	context.ctrlMap[&controls::AfMode] = ControlInfo(controls::AfModeValues);
+ 	context.ctrlMap[&controls::AfTrigger] = ControlInfo(controls::AfTriggerValues);
++	context.ctrlMap[&controls::AfSpeed] = ControlInfo(controls::AfSpeedValues);
+ 	context.ctrlMap[&controls::AfPause] = ControlInfo(controls::AfPauseValues);
+ 	/* In pixels of the output picture. The statistics use it as well. */
+ 	context.ctrlMap[&controls::AfWindows] =
+@@ -135,6 +140,8 @@ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 	state_ = State::Off;
+ 	mode_ = controls::AfModeContinuous;
+ 	locked_ = false;
++	smooth_ = false;
++	goal_ = -1;
+ 	paused_ = false;
+ 	wanted_ = -1;
+ 	manual_ = false;
+@@ -338,6 +345,7 @@ void Af::startScan(IPAContext &context, uint32_t frame)
+ 
+ 	resetMap();
+ 
++	goal_ = -1;
+ 	state_ = State::Search;
+ 	origin_ = context.activeState.af.position;
+ 	/* The longer way is more likely the right one. */
+@@ -486,6 +494,35 @@ void Af::finish(IPAContext &context, uint32_t frame, int32_t position, bool focu
+ 	move(context, frame, position);
+ }
+ 
++/* Move to where the phase shows: at once, or in small steps in videos */
++void Af::go(IPAContext &context, uint32_t frame, int32_t position)
++{
++	if (!smooth_) {
++		move(context, frame, position);
++		return;
++	}
++
++	goal_ = std::clamp(position, min_, max_);
++	glide(context, frame);
++}
++
++/* The next small step. False if the lens has arrived. */
++bool Af::glide(IPAContext &context, uint32_t frame)
++{
++	if (goal_ < 0)
++		return false;
++
++	const int32_t position = context.activeState.af.position;
++	const int32_t most = std::max((max_ - min_) / kGlideFrames, 1);
++	const int32_t next = position + std::clamp(goal_ - position, -most, most);
++	if (next == goal_)
++		goal_ = -1;
++	if (next != position)
++		move(context, frame, next);
++
++	return true;
++}
++
+ /* In focus as far as the phase tells */
+ void Af::arrive(IPAContext &context)
+ {
+@@ -536,6 +573,8 @@ bool Af::track(IPAContext &context, uint32_t frame, const SwIspStats *stats)
+ {
+ 	if (!phase_.enabled())
+ 		return false;
++	if (glide(context, frame))
++		return true;
+ 	if (stats->phaseCells_ > 1)
+ 		checked_ = false;
+ 	if (checked_)
+@@ -596,7 +635,7 @@ bool Af::track(IPAContext &context, uint32_t frame, const SwIspStats *stats)
+ 		rested_++;
+ 		drift_ += (way - drift_) / std::min(rested_, kPhaseRest);
+ 		if (rested_ >= kPhaseRest && std::abs(drift_) > range * kPhaseNear) {
+-			move(context, frame, *position + std::lround(drift_));
++			go(context, frame, *position + std::lround(drift_));
+ 			arrive(context);
+ 			return true;
+ 		}
+@@ -607,7 +646,7 @@ bool Af::track(IPAContext &context, uint32_t frame, const SwIspStats *stats)
+ 			return true;
+ 		}
+ 		way_ = way > 0 ? 1 : -1;
+-		if (++away_ < kPhaseAway)
++		if (++away_ < (smooth_ ? kPhaseAwaySmooth : kPhaseAway))
+ 			return true;
+ 		state_ = State::Track;
+ 		break;
+@@ -632,7 +671,7 @@ bool Af::track(IPAContext &context, uint32_t frame, const SwIspStats *stats)
+ 		return true;
+ 	}
+ 
+-	move(context, frame, next);
++	go(context, frame, next);
+ 	return true;
+ }
+ 
+@@ -657,8 +696,13 @@ void Af::queueRequest([[maybe_unused]] IPAContext &context,
+ 	if (paused_)
+ 		resume_ = kSettleCount;
+ 
++	const auto &speed = controls.get(controls::AfSpeed);
++	if (speed)
++		smooth_ = *speed == controls::AfSpeedNormal;
++
+ 	const auto &position = controls.get(controls::draft::FocusPosition);
+ 	if (position) {
++		goal_ = -1;
+ 		manual_ = true;
+ 		wanted_ = *position;
+ 	}
+@@ -693,8 +737,10 @@ void Af::queueRequest([[maybe_unused]] IPAContext &context,
+ 		}
+ 	}
+ 
+-	if (changed || trigger)
++	if (changed || trigger) {
+ 		checked_ = false;
++		goal_ = -1;
++	}
+ 
+ 	/* Sharpness of another window does not compare with the reference */
+ 	if (changed && state_ == State::Hold) {
+@@ -803,7 +849,9 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 		/* Take the reference once the lens has settled */
+ 		if (reference_.size() != readings_.size()) {
+ 			if (++count_ >= kSettleCount) {
+-				if (!confirmed(context.activeState.af.position) &&
++				/* A scan would be seen in a video. */
++				const bool look = !smooth_ || !focused_;
++				if (look && !confirmed(context.activeState.af.position) &&
+ 				    retries_ < (focused_ ? kRetries : kEmptyRetries)) {
+ 					/* Another scan is of no use before the picture rests. */
+ 					if (differs(before_, kMoving) && count_ < kLongChangedCount)
+@@ -817,7 +865,7 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 				 * hand. The result may be right all the same: see
+ 				 * whether it gets worse a little to both sides.
+ 				 */
+-				if (focused_ && !checking_ && differs(scanned_, kMoved)) {
++				if (look && focused_ && !checking_ && differs(scanned_, kMoved)) {
+ 					startCheck(context, frame);
+ 					break;
+ 				}
+@@ -838,7 +886,7 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 		else
+ 			count_ = 0;
+ 
+-		if ((count_ >= kChangedCount && ratio(now, previous_) < kStill && !differs(before_, kMoving)) ||
++		if ((!smooth_ && count_ >= kChangedCount && ratio(now, previous_) < kStill && !differs(before_, kMoving)) ||
+ 		    count_ >= kLongChangedCount)
+ 			startScan(context, frame);
+ 		previous_ = now;
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+index b8dff1d..50ee853 100644
+--- a/src/ipa/softisp/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -74,6 +74,8 @@ private:
+ 	void arrive(IPAContext &context);
+ 	bool unclear();
+ 	void doubt();
++	void go(IPAContext &context, uint32_t frame, int32_t position);
++	bool glide(IPAContext &context, uint32_t frame);
+ 
+ 	/* From the tuning file, in lens units. A max of 0 means the full range. */
+ 	int32_t tuningMin_ = 0;
+@@ -87,6 +89,10 @@ private:
+ 	int32_t mode_ = 0;
+ 	/* The app wants the lens to stay where it is */
+ 	bool locked_ = false;
++	/* For videos: no jumps, and no scans while the picture is in focus */
++	bool smooth_ = false;
++	/* Where the lens is going in small steps, or -1 */
++	int32_t goal_ = -1;
+ 	/* No new scans of our own accord, and measurements until they start again */
+ 	bool paused_ = false;
+ 	/* Position that the application asked for, or -1, and whether it had one */
+diff --git a/src/libcamera/software_isp/phase_stats.cpp b/src/libcamera/software_isp/phase_stats.cpp
+index 94c31e3..ce412d8 100644
+--- a/src/libcamera/software_isp/phase_stats.cpp
++++ b/src/libcamera/software_isp/phase_stats.cpp
+@@ -11,6 +11,7 @@
+ #include "libcamera/internal/software_isp/phase_stats.h"
+ 
+ #include <algorithm>
++#include <stdlib.h>
+ 
+ namespace libcamera {
+ 
+@@ -119,8 +120,9 @@ void PhaseStats::process(const uint8_t *data, const Rectangle &window,
+ 				for (int shift = -PhaseCell::kMaxShift; shift <= PhaseCell::kMaxShift; shift++) {
+ 					uint64_t sum = 0;
+ 					for (int x = 0; x < cellWidth; x++) {
+-						const int64_t diff = leftEdge[x] - rightEdge[x + shift];
+-						sum += diff * diff;
++						/* Fits, which is a lot faster than wider types */
++						const uint16_t diff = std::abs(leftEdge[x] - rightEdge[x + shift]);
++						sum += static_cast<uint32_t>(diff) * diff;
+ 					}
+ 					cell.cost[shift + PhaseCell::kMaxShift] += sum;
+ 				}

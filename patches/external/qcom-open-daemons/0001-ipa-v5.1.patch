@@ -1,0 +1,248 @@
+radio-hal: support IPA v5.1 and start after a fresh boot
+
+SM8475 has other pipe numbers for mobile data (2 and 23) and needs QMAPv5 headers. After a
+fresh start this modem reports "shutting down" until it is asked for another mode, so ask for
+low power once.
+
+diff --git a/daemons/radio-hal/src/data.rs b/daemons/radio-hal/src/data.rs
+index 91b40bc..52e520b 100644
+--- a/daemons/radio-hal/src/data.rs
++++ b/daemons/radio-hal/src/data.rs
+@@ -94,16 +94,13 @@ pub const DEFAULT_EP: Endpoint = Endpoint {
+     ep_type: wds::endpoint_type::EMBEDDED,
+     iface: 1,
+ };
+-/// The IPA pipes between AP and modem, for DPM Open Port. From the IPA v4.2
+-/// data in the mainline driver, which SM6125 uses (`compatible =
+-/// "qcom,sm6125-ipa", "qcom,sc7180-ipa"`, `drivers/net/ipa/data/
+-/// ipa_data-v4.2.c`): the AP sends on endpoint 1 (`IPA_ENDPOINT_AP_MODEM_TX`)
+-/// and receives on endpoint 9 (`IPA_ENDPOINT_AP_MODEM_RX`). DPM wants the
+-/// modem's view, so its RX is the AP's TX, as ModemManager's
+-/// `dpm_open_port` does. The stock daemon sends the same numbers. They are
+-/// fixed by the SoC, not by the phone's hardware variant.
+-pub const IPA_AP_TX_PIPE: u32 = 1;
+-pub const IPA_AP_RX_PIPE: u32 = 9;
++/// The IPA pipes between AP and modem, for DPM Open Port, from the IPA v5.1
++/// data of SM8450 (`drivers/net/ipa/data/ipa_data-v5.1.c`): the AP sends on
++/// endpoint 2 (`IPA_ENDPOINT_AP_MODEM_TX`) and receives on endpoint 23
++/// (`IPA_ENDPOINT_AP_MODEM_RX`). DPM wants the modem's view, so its RX is the
++/// AP's TX, as ModemManager's `dpm_open_port` does.
++pub const IPA_AP_TX_PIPE: u32 = 2;
++pub const IPA_AP_RX_PIPE: u32 = 23;
+ pub const DEFAULT_DEV: &str = "rmnet_ipa0";
+ 
+ /// Downlink aggregation asked of the modem: at most 10 packets and 8192
+@@ -345,14 +342,14 @@ impl DataConfig {
+         }
+     }
+ 
+-    /// QMAPv4 both ways: the modem, the IPA pipes and rmnet must use the
++    /// QMAPv5 both ways, inline checksum offload since IPA v4.5: the modem, the IPA pipes and rmnet must use the
+     /// same framing, and the IPA driver's is fixed (see
+     /// [`crate::rmnet::RMNET_FLAGS`]).
+     fn data_format(&self) -> wda::DataFormat {
+         wda::DataFormat {
+             link_layer: wda::link_layer::RAW_IP,
+-            ul_aggregation: wda::aggregation::QMAPV4,
+-            dl_aggregation: wda::aggregation::QMAPV4,
++            ul_aggregation: wda::aggregation::QMAPV5,
++            dl_aggregation: wda::aggregation::QMAPV5,
+             dl_max_datagrams: DL_MAX_DATAGRAMS,
+             dl_max_size: DL_MAX_SIZE,
+             endpoint: self.ep,
+@@ -365,8 +362,8 @@ impl DataConfig {
+ fn format_agreed(r: &wda::DataFormatResult) -> bool {
+     let is = |v: Option<u32>, want| v.is_none_or(|v| v == want);
+     is(r.link_layer, wda::link_layer::RAW_IP)
+-        && is(r.ul_aggregation, wda::aggregation::QMAPV4)
+-        && is(r.dl_aggregation, wda::aggregation::QMAPV4)
++        && is(r.ul_aggregation, wda::aggregation::QMAPV5)
++        && is(r.dl_aggregation, wda::aggregation::QMAPV5)
+ }
+ 
+ pub fn ifname(mux: u8) -> String {
+diff --git a/daemons/radio-hal/src/radio.rs b/daemons/radio-hal/src/radio.rs
+index 334220d..fa00c86 100644
+--- a/daemons/radio-hal/src/radio.rs
++++ b/daemons/radio-hal/src/radio.rs
+@@ -528,6 +528,8 @@ pub struct Radio<T: Transport, C: Callbacks> {
+     /// at boot (doha_android#222), and Android asks for nothing while the
+     /// radio is UNAVAILABLE, so the HAL has to look.
+     mode_poll: Option<Instant>,
++    /// Polls in a row that found the modem shutting down.
++    shutting_down_polls: u8,
+     /// The modem confirmed that it sends card status indications, and the
+     /// status was read after that. Until then a SIM swap may go unnoticed,
+     /// and mobile data stays off.
+@@ -577,6 +579,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
+             mode: None,
+             power_retry: None,
+             mode_poll: None,
++            shutting_down_polls: 0,
+             card_events: false,
+             card_events_retry: None,
+             iccid_retry: None,
+@@ -772,6 +775,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
+         self.sms_tx = None;
+         self.power_retry = None;
+         self.mode_poll = None;
++        self.shutting_down_polls = 0;
+         self.card_events = false;
+         self.card_events_retry = None;
+         self.sms_route = SmsRoute::Unknown;
+@@ -1417,7 +1421,17 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
+         }
+         self.mode_poll = None;
+         match self.read_mode() {
+-            Some(m) if !modem::is_transient(m) => {}
++            Some(m) if !modem::is_transient(m) => self.shutting_down_polls = 0,
++            Some(dms::operating_mode::SHUTTING_DOWN) => {
++                self.mode_poll = Some(now + MODE_POLL);
++                self.shutting_down_polls = self.shutting_down_polls.saturating_add(1);
++                // The bronco modem reports this mode after a fresh start and
++                // stays in it until it is asked for another one.
++                if self.shutting_down_polls == 2 {
++                    info!("still shutting down: asking for low power once");
++                    self.set_mode(dms::operating_mode::LOW_POWER);
++                }
++            }
+             _ => self.mode_poll = Some(now + MODE_POLL),
+         }
+     }
+@@ -3057,6 +3071,30 @@ mod tests {
+         assert_eq!(r.state().radio_state(), RadioState::On);
+     }
+ 
++    /// A modem that never leaves shutting-down is asked for low power once.
++    #[test]
++    fn stuck_shutting_down_is_asked_for_low_power() {
++        use dms::operating_mode::*;
++        let m = Modem::new();
++        m.no_sim_online();
++        m.dms.reply(GET, mode_tlvs(SHUTTING_DOWN, None));
++        m.dms.reply(SET, ok(&[]));
++        let mut r = m.radio();
++        r.callbacks().clear();
++        let t = Instant::now();
++        r.poll_mode(t + Duration::from_secs(2));
++        assert!(set_modes(&m).is_empty());
++        // The poll still finds it shutting down, the read after the request
++        // finds low power.
++        m.dms.reply_once(GET, mode_tlvs(SHUTTING_DOWN, None));
++        m.dms.reply(GET, mode_tlvs(LOW_POWER, None));
++        r.poll_mode(t + Duration::from_secs(4));
++        assert_eq!(set_modes(&m), vec![LOW_POWER]);
++        assert_eq!(r.state().radio_state(), RadioState::Off);
++        assert_eq!(r.callbacks().log(), vec![Cb::Radio(RadioState::Off)]);
++        assert!(r.mode_poll_due().is_none());
++    }
++
+     /// The indication also ends the polling.
+     #[test]
+     fn indication_ends_mode_poll() {
+@@ -5663,7 +5701,7 @@ mod data_tests {
+         // The modem says 1500, the link takes 1492.
+         assert_eq!((res.mtu_v4, res.mtu_v6), (1492, 1492));
+ 
+-        // DPM Open Port once, before WDA: EMBEDDED, 1, RX 1, TX 9.
++        // DPM Open Port once, before WDA: EMBEDDED, 1, RX 2, TX 23.
+         let dpm = d.dpm_svc();
+         assert_eq!(
+             *d.setup_order.borrow(),
+@@ -5672,7 +5710,7 @@ mod data_tests {
+         assert_eq!(dpm.sent_ids(), vec![qmi::dpm::msg::OPEN_PORT]);
+         assert_eq!(
+             dpm.last(qmi::dpm::msg::OPEN_PORT).1,
+-            vec![0x11, 17, 0, 1, 4, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 9, 0, 0, 0]
++            vec![0x11, 17, 0, 1, 4, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 23, 0, 0, 0]
+         );
+         // WDA once: raw IP, QMAPv4 both ways, the default endpoint.
+         let wda = d.wda_svc();
+@@ -5681,8 +5719,8 @@ mod data_tests {
+             wda.last(qmi::wda::msg::SET_DATA_FORMAT).1,
+             qmi::wda::DataFormat {
+                 link_layer: qmi::wda::link_layer::RAW_IP,
+-                ul_aggregation: qmi::wda::aggregation::QMAPV4,
+-                dl_aggregation: qmi::wda::aggregation::QMAPV4,
++                ul_aggregation: qmi::wda::aggregation::QMAPV5,
++                dl_aggregation: qmi::wda::aggregation::QMAPV5,
+                 dl_max_datagrams: 10,
+                 dl_max_size: 8192,
+                 endpoint: DEFAULT_EP,
+diff --git a/daemons/radio-hal/src/rmnet.rs b/daemons/radio-hal/src/rmnet.rs
+index 08d3a35..0603e9c 100644
+--- a/daemons/radio-hal/src/rmnet.rs
++++ b/daemons/radio-hal/src/rmnet.rs
+@@ -12,7 +12,7 @@
+ //! qualcomm/rmnet.rst`). The modem netdev is the IPA driver's `rmnet_ipa0`
+ //! (doha_android#197).
+ //!
+-//! Every link is made with [`RMNET_FLAGS`]: MAPv4 checksum offload both
++//! Every link is made with [`RMNET_FLAGS`]: MAPv5 checksum offload both
+ //! ways, as the IPA driver programs the pipes (see there). The flags are
+ //! the parent's, not the link's: creating a link without them would turn
+ //! the offload off for every other link.
+@@ -60,7 +60,7 @@ pub struct LinkSpec {
+ }
+ 
+ /// What rmnet puts in front of each packet with [`RMNET_FLAGS`]: the QMAP
+-/// header and the MAPv4 uplink checksum header, 4 bytes each.
++/// header and the MAPv5 checksum header, 4 bytes each.
+ pub const MAP_OVERHEAD: u32 = 8;
+ 
+ /// The MTU for a link whose parent has `parent_mtu`: `wanted`, at most
+@@ -92,24 +92,15 @@ const IFLA_RMNET_FLAGS: u16 = 2;
+ const IFF_UP: u32 = 1;
+ 
+ const RMNET_FLAGS_INGRESS_DEAGGREGATION: u32 = 1 << 0;
+-const RMNET_FLAGS_INGRESS_MAP_CKSUMV4: u32 = 1 << 2;
+-const RMNET_FLAGS_EGRESS_MAP_CKSUMV4: u32 = 1 << 3;
+-/// The framing between rmnet and the IPA pipes. The mainline IPA driver
+-/// has `.checksum = true` fixed for both modem pipes (`ipa_data-v4.2.c`),
+-/// and for IPA versions before 4.5 that is MAPv4 (`ipa_endpoint.c`):
+-/// - to the modem, the hardware takes an 8-byte header off every packet:
+-///   the 4-byte QMAP header and a 4-byte checksum header
+-///   (`ipa_qmap_header_size`). Without EGRESS_MAP_CKSUMV4 rmnet sends only
+-///   the first, and the IP header loses its first 4 bytes;
+-/// - from the modem, it appends an 8-byte checksum trailer to each packet
+-///   (`IPA_CS_OFFLOAD_DL`, `struct rmnet_map_dl_csum_trailer`). Without
+-///   INGRESS_MAP_CKSUMV4 rmnet looks for the next packet in the trailer.
+-///
+-/// ModemManager derives the same flags from the driver's `rx_offload` and
+-/// `tx_offload` ("MAPv4"); stock uses the same value, 0x0d.
++const RMNET_FLAGS_INGRESS_MAP_CKSUMV5: u32 = 1 << 4;
++const RMNET_FLAGS_EGRESS_MAP_CKSUMV5: u32 = 1 << 5;
++/// The framing between rmnet and the IPA pipes. The mainline IPA driver has
++/// `.checksum = true` fixed for both modem pipes, and since IPA v4.5 that is
++/// inline offload (`IPA_CS_OFFLOAD_INLINE`), which is MAPv5: a 4-byte checksum
++/// header after the QMAP header, in both directions, and no trailer.
+ pub const RMNET_FLAGS: u32 = RMNET_FLAGS_INGRESS_DEAGGREGATION
+-    | RMNET_FLAGS_INGRESS_MAP_CKSUMV4
+-    | RMNET_FLAGS_EGRESS_MAP_CKSUMV4;
++    | RMNET_FLAGS_INGRESS_MAP_CKSUMV5
++    | RMNET_FLAGS_EGRESS_MAP_CKSUMV5;
+ // linux/if_addr.h
+ const IFA_ADDRESS: u16 = 1;
+ const IFA_LOCAL: u16 = 2;
+@@ -553,8 +544,8 @@ mod tests {
+         want.extend_from_slice(&[0, 0]);
+         want.extend_from_slice(&ne16(12));
+         want.extend_from_slice(&ne16(2));
+-        want.extend_from_slice(&ne32(0x0d));
+-        want.extend_from_slice(&ne32(0x0d));
++        want.extend_from_slice(&ne32(0x31));
++        want.extend_from_slice(&ne32(0x31));
+         assert_eq!(m, want);
+     }
+ 
+@@ -783,8 +774,8 @@ mod tests {
+             "UP",
+             "mux_id 1 ",
+             "INGRESS_DEAGGREGATION",
+-            "INGRESS_MAP_CKSUMV4",
+-            "EGRESS_MAP_CKSUMV4",
++            "INGRESS_MAP_CKSUMV5",
++            "EGRESS_MAP_CKSUMV5",
+         ] {
+             assert!(link.contains(want), "{want} not in {link}");
+         }

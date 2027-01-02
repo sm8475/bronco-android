@@ -1,0 +1,8 @@
+# Firmware of the radios, processors and cameras.
+r_dir_file(kernel, vendor_firmware_file)
+allow kernel vendor_file:file r_file_perms;
+allow kernel vendor_firmware_file:system firmware_load;
+# QRTR's name service, for the modem and the sensors
+allow kernel self:capability net_bind_service;
+# Android's /dev is a tmpfs that ueventd fills. The kernel's own copy is unused.
+dontaudit kernel device:{ dir chr_file blk_file } *;

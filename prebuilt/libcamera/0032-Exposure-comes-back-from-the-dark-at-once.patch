@@ -1,0 +1,67 @@
+Subject: [PATCH] Exposure comes back from the dark at once
+
+Limit the filtered exposure to what the sensor can do, and filter in stops.
+Fit the length of a frame to its own exposure, not to the one it is changing to.
+
+diff --git a/src/ipa/libipa/agc_mean_luminance.cpp b/src/ipa/libipa/agc_mean_luminance.cpp
+index fa429f3..feef8ef 100644
+--- a/src/ipa/libipa/agc_mean_luminance.cpp
++++ b/src/ipa/libipa/agc_mean_luminance.cpp
+@@ -648,7 +648,7 @@ double AgcMeanLuminance::effectiveYTarget(double lux, double exposureCompensatio
+  */
+ utils::Duration AgcMeanLuminance::filterExposure(utils::Duration exposureValue)
+ {
+-	double speed = 0.2;
++	double speed = 0.35;
+ 
+ 	/* Adapt instantly if we are in startup phase. */
+ 	if (frameCount_ < kNumStartupFrames)
+@@ -661,10 +661,12 @@ utils::Duration AgcMeanLuminance::filterExposure(utils::Duration exposureValue)
+ 	 */
+ 	if (filteredExposure_ < 1.2 * exposureValue &&
+ 	    filteredExposure_ > 0.8 * exposureValue)
+-		speed = sqrt(speed);
++		speed = 0.45;
+ 
+-	filteredExposure_ = speed * exposureValue +
+-			    filteredExposure_ * (1.0 - speed);
++	/* In stops, so that it gets darker as quickly as brighter. */
++	filteredExposure_ = filteredExposure_ > 0s
++			  ? filteredExposure_ * std::pow(exposureValue / filteredExposure_, speed)
++			  : exposureValue;
+ 
+ 	return filteredExposure_;
+ }
+@@ -750,7 +752,17 @@ AgcMeanLuminance::calculateNewEv(const Params &params)
+ 	 * pass through the splitExposure() function.
+ 	 */
+ 
+-	utils::Duration newExposureValue = params.effectiveExposureValue * gain;
++	/*
++	 * No more than the sensor and the digital gain can do. The filter would
++	 * climb far above that in the dark, and take long to come back.
++	 */
++	constexpr double kMaxDigitalGain = 2.0;
++	const utils::Duration minExposureValue =
++		exposureModeHelper.minExposureTime() * exposureModeHelper.minGain();
++	const utils::Duration maxExposureValue =
++		exposureModeHelper.maxExposureTime() * exposureModeHelper.maxGain() * kMaxDigitalGain;
++	utils::Duration newExposureValue =
++		std::clamp<utils::Duration>(params.effectiveExposureValue * gain, minExposureValue, maxExposureValue);
+ 
+ 	/*
+ 	 * We filter the exposure value to make sure changes are not too jarring
+diff --git a/src/ipa/softisp/algorithms/agc.cpp b/src/ipa/softisp/algorithms/agc.cpp
+index 59d95a1..fa9e64d 100644
+--- a/src/ipa/softisp/algorithms/agc.cpp
++++ b/src/ipa/softisp/algorithms/agc.cpp
+@@ -228,6 +228,9 @@ void Agc::process(IPAContext &context,
+ 			automatic.digitalGain = previous.digitalGain;
+ 			context.activeState.headroom = previousHeadroom;
+ 		}
++
++		/* The length of the frame has to fit this exposure, not the final one. */
++		agc_.process(context.configuration.agc, context.activeState.agc, frameContext.agc, {}, metadata);
+ 	} else {
+ 		agc_.process(context.configuration.agc, context.activeState.agc, frameContext.agc, {}, metadata);
+ 	}

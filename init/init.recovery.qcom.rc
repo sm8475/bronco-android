@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+on init
+    setprop sys.usb.configfs 1
+    setprop sys.usb.controller a600000.usb
+    wait /dev/block/platform/soc@0/1d84000.ufshc/by-name/misc 20
+    symlink /dev/block/platform/soc@0/1d84000.ufshc /dev/block/bootdevice
+    symlink /dev/block/bootdevice/by-name /dev/block/by-name
+    exec_start bronco-recovery-protect
+
+on fs
+    start vendor.boot-qti
+
+service bronco-recovery-protect /system/bin/sh /system/bin/bronco-protect.sh recovery
+    user root
+    group root
+    seclabel u:r:bronco_protect:s0
+    disabled
+    oneshot
+    reboot_on_failure reboot,bootloader

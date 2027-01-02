@@ -1,0 +1,9 @@
+gpu_access({ hal_graphics_allocator_default hal_graphics_composer_default gpuservice })
+allow hal_graphics_composer_default self:netlink_kobject_uevent_socket create_socket_perms_no_ioctl;
+allow hal_graphics_composer_default sysfs_backlight:dir r_dir_perms;
+allow hal_graphics_composer_default sysfs_backlight:file rw_file_perms;
+allow hal_graphics_allocator_default dmabuf_system_heap_device:chr_file r_file_perms;
+get_prop({ hal_graphics_allocator_default hal_graphics_composer_default gpuservice }, vendor_mesa_prop)
+get_prop(domain, vendor_mesa_prop)
+hal_client_domain(hal_graphics_composer_default, hal_graphics_allocator)
+allow hal_graphics_composer_default hal_graphics_mapper_service:service_manager find;

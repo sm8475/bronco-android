@@ -1,0 +1,106 @@
+Subject: [PATCH] Delays of the sensors, and no lost settings
+
+Exposure and gain of all three sensors act two frames later, measured with alternating values.
+When frame starts get lost, write the current settings again.
+
+diff --git a/src/libcamera/delayed_controls.cpp b/src/libcamera/delayed_controls.cpp
+index 5b3ced4..103e144 100644
+--- a/src/libcamera/delayed_controls.cpp
++++ b/src/libcamera/delayed_controls.cpp
+@@ -233,6 +233,15 @@ void DelayedControls::applyControls(uint32_t sequence)
+ {
+ 	LOG(DelayedControls, Debug) << "frame " << sequence << " started";
+ 
++	while (sequence >= queueCount_) {
++		LOG(DelayedControls, Debug)
++			<< "Queue is empty, auto queue no-op.";
++		push({});
++	}
++
++	/* Frame starts can get lost. What was due for those is written now. */
++	const bool lost = sequence != writeCount_;
++
+ 	/*
+ 	 * Create control list peeking ahead in the value queue to ensure
+ 	 * values are set in time to satisfy the sensor delay.
+@@ -241,10 +250,10 @@ void DelayedControls::applyControls(uint32_t sequence)
+ 	for (auto &ctrl : values_) {
+ 		const ControlId *id = ctrl.first;
+ 		unsigned int delayDiff = maxDelay_ - controlParams_[id].delay;
+-		unsigned int index = std::max<int>(0, writeCount_ - delayDiff);
++		unsigned int index = std::max<int>(0, sequence - delayDiff);
+ 		Info &info = ctrl.second[index];
+ 
+-		if (info.updated) {
++		if (info.updated || lost) {
+ 			if (controlParams_[id].priorityWrite) {
+ 				/*
+ 				 * This control must be written now, it could
+@@ -273,12 +282,6 @@ void DelayedControls::applyControls(uint32_t sequence)
+ 
+ 	writeCount_ = sequence + 1;
+ 
+-	while (writeCount_ > queueCount_) {
+-		LOG(DelayedControls, Debug)
+-			<< "Queue is empty, auto queue no-op.";
+-		push({});
+-	}
+-
+ 	device_->setControls(&out);
+ }
+ 
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 20cfd0b..09334f0 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -132,6 +132,16 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 				.hblankDelay = 2
+ 			},
+ 		} },
++		{ "hi1336", {
++			.unitCellSize = { 1120, 1120 },
++			.testPatternModes = {},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "hi846", {
+ 			.unitCellSize = { 1120, 1120 },
+ 			.testPatternModes = {
+@@ -426,6 +436,16 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 			},
+ 			.sensorDelays = { },
+ 		} },
++		{ "ov32b40", {
++			.unitCellSize = { 700, 700 },
++			.testPatternModes = {},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "ov4689", {
+ 			.unitCellSize = { 2000, 2000 },
+ 			.testPatternModes = {
+@@ -440,6 +460,16 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 			},
+ 			.sensorDelays = { },
+ 		} },
++		{ "ov50a", {
++			.unitCellSize = { 1000, 1000 },
++			.testPatternModes = {},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "ov5640", {
+ 			.unitCellSize = { 1400, 1400 },
+ 			.testPatternModes = {

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android reads the light sensor's waiting time only when a file like this
+     exists; without one it does not wait at all and auto-brightness moves in
+     visible steps. 500 ms is the ROM's own value (config.xml). The slow ramps
+     are below the default 0.23 so that a new target arrives while the last
+     change is still moving. Everything else falls back to config.xml. -->
+<displayConfiguration>
+    <autoBrightness enabled="true">
+        <brighteningLightDebounceMillis>500</brighteningLightDebounceMillis>
+        <darkeningLightDebounceMillis>500</darkeningLightDebounceMillis>
+    </autoBrightness>
+    <screenBrightnessRampFastDecrease>0.70472443</screenBrightnessRampFastDecrease>
+    <screenBrightnessRampFastIncrease>0.70472443</screenBrightnessRampFastIncrease>
+    <screenBrightnessRampSlowDecrease>0.05</screenBrightnessRampSlowDecrease>
+    <screenBrightnessRampSlowIncrease>0.07</screenBrightnessRampSlowIncrease>
+</displayConfiguration>

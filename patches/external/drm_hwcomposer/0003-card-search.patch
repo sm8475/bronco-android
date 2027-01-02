@@ -1,0 +1,26 @@
+Find the display when its card number is not 0.
+
+The boot display (simpledrm) takes card0 and is gone once the real driver
+starts, which then is card1. The search stopped at the first missing number, so
+it found nothing. Look at all numbers a card can have.
+
+--- a/drm/ResourceManager.cpp
++++ b/drm/ResourceManager.cpp
+@@ -65,13 +65,15 @@
+     }
+   } else {
+     path_pattern.resize(path_pattern.size() - 1);
+-    for (int idx = 0;; ++idx) {
++    // The kernel numbers cards from 0 to 63. Numbers can be missing.
++    constexpr int kMaxCards = 64;
++    for (int idx = 0; idx < kMaxCards; ++idx) {
+       std::ostringstream path;
+       path << path_pattern << idx;
+ 
+       struct stat buf {};
+       if (stat(path.str().c_str(), &buf) != 0)
+-        break;
++        continue;
+ 
+       auto dev = DrmDevice::CreateInstance(path.str(), this, idx);
+       if (dev) {

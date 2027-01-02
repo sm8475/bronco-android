@@ -1,0 +1,52 @@
+Subject: [PATCH] gnss: identify the Android framework in LOC registration
+
+Bronco rejects the event mask alone with QMI INVALID_ARGUMENT.
+Use the optional client fields documented in libqmi 532de37e84da.
+
+diff --git a/crates/gnss-core/src/driver.rs b/crates/gnss-core/src/driver.rs
+index 4ee65f2..cb6f03c 100644
+--- a/crates/gnss-core/src/driver.rs
++++ b/crates/gnss-core/src/driver.rs
+@@ -56,7 +56,7 @@ pub fn send<T: Transport>(
+     timeout: Duration,
+ ) -> Result<(), CommandError> {
+     match command {
+-        Command::RegisterEvents(mask) => loc.register_events(*mask, timeout),
++        Command::RegisterEvents(mask) => loc.register_android_events(*mask, timeout),
+         Command::SetOperationMode(mode) => match loc.set_operation_mode(*mode, timeout) {
+             Ok(loc::status::SUCCESS) => Ok(()),
+             Ok(s) => return Err(CommandError::Status(s)),
+@@ -168,6 +168,9 @@ mod tests {
+         );
+         let sent = fake.sent.borrow();
+         assert_eq!(sent[0].get::<u64>(0x01), Ok(Some(EVENTS)));
++        assert_eq!(sent[0].get::<u32>(0x10), Ok(Some(u32::from_le_bytes(*b"GNSS"))));
++        assert_eq!(sent[0].get::<u32>(0x11), Ok(Some(1)));
++        assert_eq!(sent[0].get::<u8>(0x12), Ok(Some(0)));
+         assert_eq!(sent[1].get::<u32>(0x01), Ok(Some(4)));
+         assert_eq!(sent[2].payload(), start.encode());
+         assert_eq!(sent[3].get::<u8>(0x01), Ok(Some(3)));
+diff --git a/crates/qmi/src/loc.rs b/crates/qmi/src/loc.rs
+index 4137518..5281762 100644
+--- a/crates/qmi/src/loc.rs
++++ b/crates/qmi/src/loc.rs
+@@ -405,6 +405,19 @@ impl<T: Transport> Loc<T> {
+         Ok(())
+     }
+ 
++    /// Register the Android framework HAL, distinct from a standalone LOC client.
++    pub fn register_android_events(&mut self, mask: u64, timeout: Duration) -> Result<(), Error> {
++        let request = TlvWriter::new()
++            .put(0x01, &mask)
++            .put_str(0x10, "GNSS")
++            .put(0x11, &1u32) // application framework (AFW)
++            .put(0x12, &0u8) // no positioning request notifications
++            .finish()
++            .expect("fixed size");
++        self.client.call(msg::REGISTER_EVENTS, &request, timeout)?;
++        Ok(())
++    }
++
+     /// Sets the operation mode and waits up to `timeout` (in all) for the
+     /// outcome indication; returns its [`status`]. An outcome left queued
+     /// by an earlier call that timed out is dropped first, see

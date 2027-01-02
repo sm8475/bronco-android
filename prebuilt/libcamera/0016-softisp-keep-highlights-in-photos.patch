@@ -1,0 +1,1193 @@
+Subject: [PATCH] softisp, android: keep highlights in photos
+
+Expose darker when bright parts would be cut off, and brighten the rest again
+when the picture is developed. Photos get a local tone curve, so that lamps and
+lit paper keep their shades next to dark rooms.
+
+Use the parameters that belong to the same frame, and give up frames without
+any when the camera stops.
+
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index c79df4c..db8d8c3 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -60,6 +60,13 @@ struct DebayerParams {
+ 	alignas(4) std::array<uint8_t, kToneSize * 4> toneLut = {};
+ 	uint64_t toneLutVersion = 0;
+ 
++	/*
++	 * How much darker than normal the sensor exposed, to keep bright parts.
++	 * toneLut makes up for it, plainToneLut does not.
++	 */
++	float headroom = 1.0;
++	alignas(4) std::array<uint8_t, kToneSize * 4> plainToneLut = {};
++
+ 	/* Autofocus moves the lens and needs the sharpness of every frame. */
+ 	bool focusing = false;
+ 
+diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+index 44f98be..07e7d0e 100644
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -83,10 +83,12 @@ public:
+ 	void queueRequest(const uint32_t frame, const ControlList &controls);
+ 	int queueBuffers(uint32_t frame, FrameBuffer *input,
+ 			 const std::map<const Stream *, FrameBuffer *> &outputs,
+-			 bool halfSize = false);
++			 bool halfSize,
++			 const ControlList &sensorControls);
+ 	bool supportsHalfSize() const;
+ 
+-	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, bool halfSize);
++	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, bool halfSize,
++		     const ControlList &sensorControls);
+ 
+ 	void configurePhase(const Size &size, unsigned int stride, unsigned int blackLevel);
+ 	void queuePhaseBuffer(FrameBuffer *buffer);
+@@ -110,6 +112,15 @@ private:
+ 	Thread ispWorkerThread_;
+ 	SharedMemObject<DebayerParams> sharedParams_;
+ 	DebayerParams debayerParams_;
++
++	/* Pictures that wait for their parameters */
++	struct Pending {
++		uint32_t frame;
++		FrameBuffer *input;
++		FrameBuffer *output;
++		bool halfSize;
++	};
++	std::deque<Pending> pending_;
+ 	DmaBufAllocator dmaHeap_;
+ 	bool ccmEnabled_;
+ 	bool lscEnabled_;
+diff --git a/include/libcamera/ipa/softisp.mojom b/include/libcamera/ipa/softisp.mojom
+index 0e9aada..bf2f63f 100644
+--- a/include/libcamera/ipa/softisp.mojom
++++ b/include/libcamera/ipa/softisp.mojom
+@@ -34,7 +34,7 @@ interface IPASoftIspInterface {
+ 		    libcamera.ControlList startControls);
+ 
+ 	[async] queueRequest(uint32 frame, libcamera.ControlList sensorControls);
+-	[async] computeParams(uint32 frame);
++	[async] computeParams(uint32 frame, libcamera.ControlList sensorControls);
+ 	[async] processStats(uint32 frame,
+ 			     uint32 bufferId,
+ 			     libcamera.ControlList sensorControls);
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index 9eb9b82..87ec6bf 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -560,8 +560,8 @@ void CameraCapabilities::addRawMetadata()
+ 	const int32_t whole[] = { 0, 0, static_cast<int32_t>(sourceSize_.width),
+ 				  static_cast<int32_t>(sourceSize_.height) };
+ 	add(ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE, whole);
+-	/* The source picture is not brightened after the sensor */
+-	const int32_t boost[] = { 100, 100 };
++	/* The source picture is brightened as much as the sensor exposed darker. */
++	const int32_t boost[] = { 100, 800 };
+ 	add(ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE, boost);
+ 	availableResultKeys_.insert(ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST);
+ 	availableResultKeys_.insert(ANDROID_SENSOR_NEUTRAL_COLOR_POINT);
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index dcab144..275dbcb 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -34,6 +34,8 @@
+ 
+ #include "system/graphics.h"
+ 
++#include "libcamera/internal/software_isp/debayer_params.h"
++
+ #include "camera_buffer.h"
+ #include "camera_hal_config.h"
+ #include "camera_ops.h"
+@@ -1901,12 +1903,25 @@ void CameraDevice::requestComplete(Request *request)
+ 	}
+ }
+ 
++/* How much darker than normal the sensor exposed, see DebayerParams */
++static float exposureHeadroom(const ControlList &metadata)
++{
++	const auto bytes = metadata.get(controls::draft::DevelopParams);
++	DebayerParams params;
++	if (!bytes || bytes->size() != sizeof(params))
++		return 1.0f;
++	memcpy(&params, bytes->data(), sizeof(params));
++	return params.headroom;
++}
++
+ /* Hold on to the latest pictures, for the photo that may come next. */
+ void CameraDevice::keepSource(Camera3RequestDescriptor *descriptor)
+ {
+ 	const ControlList &metadata = descriptor->request_->metadata();
+-	const double gain = metadata.get(controls::AnalogueGain).value_or(0.0f);
+-	const double exposure = gain * metadata.get(controls::ExposureTime).value_or(0);
++	const double sensorGain = metadata.get(controls::AnalogueGain).value_or(0.0f);
++	const double exposure = sensorGain * metadata.get(controls::ExposureTime).value_or(0);
++	/* What it takes to show the picture */
++	const double gain = sensorGain * exposureHeadroom(metadata);
+ 	const bool full = descriptor->sourceSize_ == capabilities_.fullSize();
+ 	/* Only matters where pictures from several positions are joined */
+ 	const int32_t focus = !full || focusStack_.empty() ? -1 :
+@@ -1949,9 +1964,11 @@ void CameraDevice::keepSource(Camera3RequestDescriptor *descriptor)
+ 			continue;
+ 		descriptor->mergeRaw_ = raw;
+ 		for (const RecentSource &recent : recentSources_) {
++			/* Raw pictures can be brought to the same exposure. */
+ 			if (recent.flash == flash &&
+-			    std::abs(recent.exposure - exposure) < exposure * 0.03)
+-				descriptor->earlier_.push_back({ recent.buffer, recent.focus });
++			    std::abs(recent.exposure - exposure) < exposure * (raw ? 0.25 : 0.03))
++				descriptor->earlier_.push_back({ recent.buffer, recent.focus,
++								 static_cast<float>(exposure / recent.exposure) });
+ 		}
+ 	}
+ 
+@@ -2390,7 +2407,8 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
+ 
+ 	if (appHasRaw_)
+ 		resultMetadata->addEntry(ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST,
+-					 int32_t(100));
++					 std::clamp<int32_t>(std::lround(exposureHeadroom(metadata) * 100),
++							     100, 800));
+ 
+ 	/* What a white area looks like in the raw picture */
+ 	const auto &colourGains = metadata.get(controls::ColourGains);
+diff --git a/src/android/camera_request.h b/src/android/camera_request.h
+index a12697d..e66e383 100644
+--- a/src/android/camera_request.h
++++ b/src/android/camera_request.h
+@@ -82,6 +82,8 @@ public:
+ 		std::shared_ptr<libcamera::FrameBuffer> buffer;
+ 		/* Where the lens was, or -1 */
+ 		int32_t focus;
++		/* To the exposure of this request */
++		float scale;
+ 	};
+ 	std::vector<Earlier> earlier_;
+ 	/* They are raw, and the one of this request is as well. */
+diff --git a/src/android/jpeg/local_tone.cpp b/src/android/jpeg/local_tone.cpp
+new file mode 100644
+index 0000000..2d6a452
+--- /dev/null
++++ b/src/android/jpeg/local_tone.cpp
+@@ -0,0 +1,243 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Brightness by area, to show dark and bright parts of a scene together
++ *
++ * The picture is developed with several exposures, and each area takes most from
++ * those that show it well: Mertens et al., "Exposure Fusion", 2007. Only the
++ * brightness is made this way, in a small picture. The factors go to the large
++ * picture with a guided filter: He et al., 2010.
++ */
++
++#include "local_tone.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++
++#include "parallel.h"
++
++namespace {
++
++/* Brightness that shows an area well, and how far from it is still good */
++constexpr float kBest = 0.5f;
++constexpr float kSpread = 0.22f;
++
++/* Stops from the normal exposure to the brightest and the darkest one */
++constexpr float kLift = 1.7f;
++constexpr float kLower = -1.5f;
++
++/* How far from the normal exposure areas go gladly. More looks flat. */
++constexpr float kReach = 1.8f;
++constexpr float kReachDown = 1.0f;
++
++/* Of the guided filter: pixels of the small picture, and variance of log2 */
++constexpr int kRadius = 8;
++constexpr float kFlat = 0.05f;
++
++struct Plane {
++	int width = 0;
++	int height = 0;
++	std::vector<float> data;
++
++	Plane() = default;
++	Plane(int w, int h) : width(w), height(h), data(static_cast<size_t>(w) * h) {}
++	float *row(int y) { return &data[static_cast<size_t>(y) * width]; }
++	const float *row(int y) const { return &data[static_cast<size_t>(y) * width]; }
++};
++
++/* Half the size, with 1 3 3 1 */
++Plane smaller(const Plane &in)
++{
++	Plane out((in.width + 1) / 2, (in.height + 1) / 2);
++	parallelRows(out.height, [&](unsigned int first, unsigned int last) {
++		std::vector<float> line(in.width);
++		for (int y = first; y < static_cast<int>(last); y++) {
++			std::array<const float *, 4> r;
++			for (int i = 0; i < 4; i++)
++				r[i] = in.row(std::clamp(2 * y - 1 + i, 0, in.height - 1));
++			for (int x = 0; x < in.width; x++)
++				line[x] = (r[0][x] + r[3][x] + 3 * (r[1][x] + r[2][x])) / 8;
++			float *o = out.row(y);
++			for (int x = 0; x < out.width; x++) {
++				auto at = [&](int i) { return line[std::clamp(2 * x + i, 0, in.width - 1)]; };
++				o[x] = (at(-1) + at(2) + 3 * (at(0) + at(1))) / 8;
++			}
++		}
++	});
++	return out;
++}
++
++/* Twice the size of SMALL, as large as OUT, times FACTOR and added to it */
++void addLarger(const Plane &small, float factor, Plane &out)
++{
++	parallelRows(out.height, [&](unsigned int first, unsigned int last) {
++		std::vector<float> line(small.width);
++		for (int y = first; y < static_cast<int>(last); y++) {
++			const float *near = small.row(y / 2);
++			const float *far = small.row(std::clamp(y / 2 + (y & 1 ? 1 : -1), 0, small.height - 1));
++			for (int x = 0; x < small.width; x++)
++				line[x] = (3 * near[x] + far[x]) / 4 * factor;
++			float *o = out.row(y);
++			for (int x = 0; x < out.width; x++)
++				o[x] += (3 * line[x / 2] +
++					 line[std::clamp(x / 2 + (x & 1 ? 1 : -1), 0, small.width - 1)]) / 4;
++		}
++	});
++}
++
++/* Mean of the square around each pixel */
++Plane mean(const Plane &in)
++{
++	Plane rows(in.width, in.height), out(in.width, in.height);
++	parallelRows(in.height, [&](unsigned int first, unsigned int last) {
++		for (int y = first; y < static_cast<int>(last); y++) {
++			const float *p = in.row(y);
++			float *o = rows.row(y);
++			auto at = [&](int x) { return p[std::clamp(x, 0, in.width - 1)]; };
++			double sum = 0;
++			for (int i = -kRadius; i <= kRadius; i++)
++				sum += at(i);
++			for (int x = 0; x < in.width; x++) {
++				o[x] = sum / (2 * kRadius + 1);
++				sum += at(x + kRadius + 1) - at(x - kRadius);
++			}
++		}
++	});
++	parallelRows(in.height, [&](unsigned int first, unsigned int last) {
++		std::vector<double> sum(in.width);
++		auto row = [&](int y) { return rows.row(std::clamp(y, 0, in.height - 1)); };
++		for (int i = -kRadius; i <= kRadius; i++) {
++			const float *p = row(static_cast<int>(first) + i);
++			for (int x = 0; x < in.width; x++)
++				sum[x] += p[x];
++		}
++		for (int y = first; y < static_cast<int>(last); y++) {
++			float *o = out.row(y);
++			const float *in1 = row(y + kRadius + 1), *out1 = row(y - kRadius);
++			for (int x = 0; x < in.width; x++) {
++				o[x] = sum[x] / (2 * kRadius + 1);
++				sum[x] += in1[x] - out1[x];
++			}
++		}
++	});
++	return out;
++}
++
++template<typename F>
++Plane each(int width, int height, F function)
++{
++	Plane out(width, height);
++	parallelRows(height, [&](unsigned int first, unsigned int last) {
++		for (size_t i = static_cast<size_t>(first) * width; i < static_cast<size_t>(last) * width; i++)
++			out.data[i] = function(i);
++	});
++	return out;
++}
++
++} /* namespace */
++
++std::vector<float> localTone(const std::vector<float> &light, const std::vector<float> &white,
++			     int width, int height, float headroom, const std::function<float(float)> &tone)
++{
++	/* The curve by log2 of the light, from kLeastLight, and back */
++	constexpr int kSteps = 1024;
++	constexpr float kFirst = -12.0f, kLast = 0.0f;
++	std::array<float, kSteps + 1> curve;
++	for (int i = 0; i <= kSteps; i++)
++		curve[i] = tone(std::exp2(kFirst + (kLast - kFirst) * i / kSteps));
++	auto forward = [&](float stops) {
++		const float at = std::clamp((stops - kFirst) / (kLast - kFirst), 0.0f, 1.0f) * kSteps;
++		const int i = std::min<int>(at, kSteps - 1);
++		return curve[i] + (curve[i + 1] - curve[i]) * (at - i);
++	};
++	auto back = [&](float value) {
++		const int i = std::clamp<int>(std::upper_bound(curve.begin(), curve.end(), value) -
++						      curve.begin(), 1, kSteps) - 1;
++		const float step = curve[i + 1] - curve[i];
++		const float part = step > 0 ? std::clamp((value - curve[i]) / step, 0.0f, 1.0f) : 0;
++		return kFirst + (kLast - kFirst) * (i + part) / kSteps;
++	};
++
++	const Plane stops = each(width, height, [&](size_t i) {
++		return std::log2(std::max(light[i], kLeastLight));
++	});
++
++	const float most = std::log2(headroom) + kLift;
++	const int count = std::ceil(most - kLower) + 1;
++	const Plane fullness = each(width, height, [&](size_t i) {
++		const float part = std::min(light[i] / white[i], 1.0f);
++		return part * part * part * part;
++	});
++	std::vector<Plane> shown, weight;
++	for (int n = 0; n < count; n++) {
++		const float more = kLower + (most - kLower) * n / (count - 1);
++		const float factor = std::exp2(more);
++		const float away = (more - std::log2(headroom)) / (more < std::log2(headroom) ? kReachDown : kReach);
++		const float liked = std::exp(-0.5f * away * away);
++		shown.push_back(each(width, height, [&](size_t i) {
++			/* What was too bright for the sensor stays white. */
++			const float used = more < 0 ? factor + (1 - factor) * fullness.data[i] : factor;
++			return forward(stops.data[i] + (more < 0 ? std::log2(used) : more));
++		}));
++		weight.push_back(each(width, height, [&](size_t i) {
++			const float off = (shown[n].data[i] - kBest) / kSpread;
++			return liked * std::exp(-0.5f * off * off) + 1e-4f;
++		}));
++	}
++	const Plane total = each(width, height, [&](size_t i) {
++		float sum = 0;
++		for (const Plane &one : weight)
++			sum += one.data[i];
++		return sum;
++	});
++
++	/* Blend band by band, or borders between the exposures would show. */
++	std::vector<Plane> bands;
++	for (int n = 0; n < count; n++) {
++		Plane w = each(width, height, [&](size_t i) { return weight[n].data[i] / total.data[i]; });
++		Plane v = std::move(shown[n]);
++		for (size_t level = 0;; level++) {
++			const bool last = std::min(v.width, v.height) <= 8;
++			Plane next;
++			if (level == bands.size())
++				bands.emplace_back(v.width, v.height);
++			Plane band = v;
++			if (!last) {
++				next = smaller(v);
++				addLarger(next, -1.0f, band);
++			}
++			for (size_t i = 0; i < band.data.size(); i++)
++				bands[level].data[i] += band.data[i] * w.data[i];
++			if (last)
++				break;
++			v = std::move(next);
++			w = smaller(w);
++		}
++	}
++	for (size_t level = bands.size() - 1; level > 0; level--)
++		addLarger(bands[level], 1.0f, bands[level - 1]);
++
++	/* What to add to the stops of each pixel, as a line over its stops */
++	const Plane change = each(width, height, [&](size_t i) {
++		return std::clamp(back(bands[0].data[i]) - stops.data[i], kLower, most);
++	});
++	const Plane meanStops = mean(stops), meanChange = mean(change);
++	const Plane squares = mean(each(width, height, [&](size_t i) { return stops.data[i] * stops.data[i]; }));
++	const Plane products = mean(each(width, height, [&](size_t i) { return stops.data[i] * change.data[i]; }));
++	Plane a = each(width, height, [&](size_t i) {
++		return (products.data[i] - meanStops.data[i] * meanChange.data[i]) /
++		       (squares.data[i] - meanStops.data[i] * meanStops.data[i] + kFlat);
++	});
++	Plane b = each(width, height, [&](size_t i) {
++		return meanChange.data[i] - a.data[i] * meanStops.data[i];
++	});
++	a = mean(a);
++	b = mean(b);
++
++	std::vector<float> result(light.size() * 2);
++	for (size_t i = 0; i < light.size(); i++) {
++		result[2 * i] = a.data[i];
++		result[2 * i + 1] = b.data[i];
++	}
++	return result;
++}
+diff --git a/src/android/jpeg/local_tone.h b/src/android/jpeg/local_tone.h
+new file mode 100644
+index 0000000..6f39ddb
+--- /dev/null
++++ b/src/android/jpeg/local_tone.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Brightness by area, to show dark and bright parts of a scene together
++ */
++
++#pragma once
++
++#include <functional>
++#include <vector>
++
++/*
++ * LIGHT is a small version of a picture, with the light of each pixel, and WHITE
++ * the most that the sensor could tell apart there. The picture was exposed darker by HEADROOM to keep bright parts, and TONE is the
++ * curve for one with the normal exposure.
++ *
++ * Returns a and b for each pixel. The light l of the large picture is to be
++ * multiplied by 2^(a * log2(l) + b), which keeps edges sharp.
++ */
++std::vector<float> localTone(const std::vector<float> &light, const std::vector<float> &white,
++			     int width, int height, float headroom, const std::function<float(float)> &tone);
++
++/* The least light that localTone() tells apart */
++constexpr float kLeastLight = 1.0f / 4096;
+diff --git a/src/android/jpeg/meson.build b/src/android/jpeg/meson.build
+index 7bda136..d4220cd 100644
+--- a/src/android/jpeg/meson.build
++++ b/src/android/jpeg/meson.build
+@@ -5,6 +5,7 @@ android_hal_sources += files([
+     'encoder_libjpeg.cpp',
+     'exif.cpp',
+     'merge.cpp',
++    'local_tone.cpp',
+     'post_processor_jpeg.cpp',
+     'raw_align.cpp',
+     'raw_merge.cpp',
+diff --git a/src/android/jpeg/post_processor_jpeg.cpp b/src/android/jpeg/post_processor_jpeg.cpp
+index ae9730c..f07b0cc 100644
+--- a/src/android/jpeg/post_processor_jpeg.cpp
++++ b/src/android/jpeg/post_processor_jpeg.cpp
+@@ -99,20 +99,20 @@ bool PostProcessorJpeg::mergeRaw(const Camera3RequestDescriptor &request, float
+ 	DebayerParams params;
+ 	memcpy(&params, bytes->data(), sizeof(params));
+ 
+-	std::vector<const FrameBuffer *> buffers{ request.rawBuffer_.get() };
++	std::vector<std::pair<const FrameBuffer *, float>> buffers{ { request.rawBuffer_.get(), 1.0f } };
+ 	for (auto earlier = request.earlier_.rbegin(); earlier != request.earlier_.rend(); ++earlier)
+-		buffers.push_back(earlier->buffer.get());
++		buffers.push_back({ earlier->buffer.get(), earlier->scale });
+ 
+ 	std::list<DmaSyncer> syncs;
+ 	std::list<MappedFrameBuffer> maps;
+ 	std::vector<RawMerger::Picture> pictures;
+-	for (const FrameBuffer *buffer : buffers) {
++	for (const auto &[buffer, scale] : buffers) {
+ 		syncs.emplace_back(buffer->planes()[0].fd, DmaSyncer::SyncType::Read);
+ 		const MappedFrameBuffer &map =
+ 			maps.emplace_back(buffer, MappedFrameBuffer::MapFlag::Read);
+ 		if (!map.isValid())
+ 			return false;
+-		pictures.push_back({ map.planes()[0].data(), 1.0f });
++		pictures.push_back({ map.planes()[0].data(), scale });
+ 	}
+ 
+ 	const BayerFormat::Order order = BayerFormat::fromPixelFormat(capabilities.rawFormat()).order;
+@@ -132,8 +132,9 @@ bool PostProcessorJpeg::mergeRaw(const Camera3RequestDescriptor &request, float
+ 	std::ranges::copy(params.combinedMatrix.data(), settings.colour.begin());
+ 	settings.lens = params.lscLut.data();
+ 	settings.lensSize = DebayerParams::kLscGridSize;
+-	settings.tone = params.toneLut.data();
++	settings.tone = params.plainToneLut.data();
+ 	settings.toneSize = DebayerParams::kToneSize;
++	settings.headroom = headroom_ = params.headroom;
+ 
+ 	merged_.resize(static_cast<size_t>(size.width) * size.height * 4);
+ 	return merger_.merge(pictures, settings, merged_.data());
+@@ -185,6 +186,7 @@ PostProcessorJpeg::scaleSource(Camera3RequestDescriptor::StreamBuffer *streamBuf
+ 	const bool raw = streamBuffer->request->mergeRaw_ &&
+ 			 mergeRaw(*streamBuffer->request, metadata.get(controls::AnalogueGain).value_or(1.0f));
+ 	if (raw) {
++		gain *= headroom_ * headroom_;
+ 		/* The same part of the sensor as in the developed pictures */
+ 		const Size &rawSize = cameraDevice_->capabilities()->rawSize();
+ 		sourceStride = rawSize.width * 4;
+@@ -243,7 +245,7 @@ PostProcessorJpeg::scaleSource(Camera3RequestDescriptor::StreamBuffer *streamBuf
+ 				<< parts.size() << " lens positions, at least " << fewest << " each, in "
+ 				<< std::chrono::duration_cast<std::chrono::milliseconds>(
+ 					   std::chrono::steady_clock::now() - mergeStart).count()
+-				<< " ms";
++				<< " ms, exposed darker by " << (raw ? headroom_ : 1.0f);
+ 	}
+ 
+ 	scaled_.resize(static_cast<size_t>(streamSize_.width) * streamSize_.height * 4);
+@@ -255,7 +257,8 @@ PostProcessorJpeg::scaleSource(Camera3RequestDescriptor::StreamBuffer *streamBuf
+ 
+ 	const auto start = std::chrono::steady_clock::now();
+ 	denoise(scaled_.data(), streamSize_.width, streamSize_.height, gain);
+-	brightenShadows(scaled_.data(), streamSize_.width, streamSize_.height, gain);
++	if (!raw)
++		brightenShadows(scaled_.data(), streamSize_.width, streamSize_.height, gain);
+ 	LOG(JPEG, Info) << "Finished at noise like gain " << gain << " in "
+ 			<< std::chrono::duration_cast<std::chrono::milliseconds>(
+ 				   std::chrono::steady_clock::now() - start).count()
+diff --git a/src/android/jpeg/post_processor_jpeg.h b/src/android/jpeg/post_processor_jpeg.h
+index 3266230..b09e4c4 100644
+--- a/src/android/jpeg/post_processor_jpeg.h
++++ b/src/android/jpeg/post_processor_jpeg.h
+@@ -45,6 +45,7 @@ private:
+ 	bool rgbSource_ = false;
+ 	std::vector<uint8_t> scaled_;
+ 
++	float headroom_ = 1.0f;
+ 	RawMerger merger_;
+ 	std::vector<uint8_t> merged_;
+ };
+diff --git a/src/android/jpeg/raw_merge.cpp b/src/android/jpeg/raw_merge.cpp
+index e129c7d..fa22390 100644
+--- a/src/android/jpeg/raw_merge.cpp
++++ b/src/android/jpeg/raw_merge.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include "raw_merge.h"
+ 
++#include <cmath>
++
+ #include <future>
+ #include <map>
+ #include <string>
+@@ -21,6 +23,7 @@
+ #include <EGL/eglext.h>
+ #include <GLES3/gl31.h>
+ 
++#include "local_tone.h"
+ #include "raw_align.h"
+ 
+ namespace {
+@@ -54,6 +57,13 @@ vec3 allGains(vec2 at)
+ 	return gains * texture(lens, at).rgb * (255.0 / 64.0);
+ }
+ 
++/* Where the first colour is full. Above it the colours are wrong. */
++float whiteAt(vec2 at)
++{
++	vec3 all = allGains(at);
++	return min(all.r, min(all.g, all.b));
++}
++
+ /* 0, 0 for red, 1, 1 for blue */
+ ivec2 colourAt(ivec2 p)
+ {
+@@ -287,10 +297,32 @@ void main()
+ }
+ )";
+ 
++/* The light of the merged picture, for localTone() */
++constexpr char kLight[] = R"(
++uniform sampler2D sum;
++uniform mat3 colour;
++uniform int step;
++
++void main()
++{
++	ivec2 p = ivec2(gl_FragCoord.xy) * step;
++	vec4 v = vec4(0.0);
++	for (int y = 0; y < step; y++)
++		for (int x = 0; x < step; x++)
++			v += texelFetch(sum, min(p + ivec2(x, y), size - 1), 0);
++	float white = whiteAt((vec2(p) + 0.5 * float(step)) / vec2(size));
++	vec3 rgb = clamp(colour * clamp(v.rgb / v.a, 0.0, white), 0.0, white);
++	result = vec4(dot(rgb, vec3(0.299, 0.587, 0.114)), white, 0.0, 1.0);
++}
++)";
++
+ constexpr char kDevelop[] = R"(
+ uniform sampler2D sum;
++uniform sampler2D area;
+ uniform sampler2D tone;
+ uniform mat3 colour;
++uniform float leastLight;
++uniform float mostStops;
+ 
+ /* See DebayerParams::toneLut. */
+ float curve(float value)
+@@ -302,7 +334,11 @@ float curve(float value)
+ void main()
+ {
+ 	vec4 v = texelFetch(sum, ivec2(gl_FragCoord.xy), 0);
+-	vec3 rgb = clamp(colour * clamp(v.rgb / v.a, 0.0, 1.0), 0.0, 1.0);
++	float white = whiteAt(gl_FragCoord.xy / vec2(size));
++	vec3 rgb = clamp(colour * clamp(v.rgb / v.a, 0.0, white), 0.0, white);
++	float stops = log2(max(dot(rgb, vec3(0.299, 0.587, 0.114)), leastLight));
++	vec2 line = texture(area, gl_FragCoord.xy / vec2(size)).rg;
++	rgb = min(rgb * exp2(clamp(line.x * stops + line.y, -2.0, mostStops)), 1.0);
+ 	result = vec4(curve(rgb.r), curve(rgb.g), curve(rgb.b), 1.0);
+ }
+ )";
+@@ -377,7 +413,8 @@ bool RawMerger::Gpu::start()
+ 
+ 	return build("unpack", kUnpack) && build("green", kGreen) && build("colour", kColour) &&
+ 	       build("difference", kDifference) && build("trust", kTrust) &&
+-	       build("shrink", kShrink) && build("add", kAdd) && build("develop", kDevelop);
++	       build("shrink", kShrink) && build("add", kAdd) && build("light", kLight) &&
++	       build("develop", kDevelop);
+ }
+ 
+ bool RawMerger::Gpu::build(const char *name, const char *shader)
+@@ -567,8 +604,35 @@ bool RawMerger::Gpu::run(std::span<const Picture> pictures, const Settings &sett
+ 		glFlush();
+ 	}
+ 
++	/* Brighten what is dark, by areas. */
++	constexpr int kStep = 4;
++	const Texture small = texture(width / kStep, height / kStep, GL_RGBA16F, false);
++	glUseProgram(programs_["light"]);
++	glUniform1i(glGetUniformLocation(programs_["light"], "step"), kStep);
++	draw("light", small, { { "sum", sum }, { "lens", lens } });
++	std::vector<float> pixels(static_cast<size_t>(small.width) * small.height * 4);
++	glReadPixels(0, 0, small.width, small.height, GL_RGBA, GL_FLOAT, pixels.data());
++	std::vector<float> lights(pixels.size() / 4), whites(lights.size());
++	for (size_t i = 0; i < lights.size(); i++) {
++		lights[i] = pixels[4 * i];
++		whites[i] = pixels[4 * i + 1];
++	}
++	const std::vector<float> lines =
++		localTone(lights, whites, small.width, small.height, settings.headroom, [&](float value) {
++			const float at = std::sqrt(value) * (settings.toneSize - 1);
++			const unsigned int i = std::min<unsigned int>(at, settings.toneSize - 2);
++			auto entry = [&](unsigned int n) {
++				return settings.tone[4 * n] * 256.0f + settings.tone[4 * n + 1];
++			};
++			return (entry(i) + (entry(i + 1) - entry(i)) * (at - i)) / 65535.0f;
++		});
++	const Texture area = texture(small.width, small.height, GL_RG16F, true);
++	fill(area, GL_RG, GL_FLOAT, lines.data());
++	set("develop", "leastLight", kLeastLight);
++	set("develop", "mostStops", std::log2(settings.headroom) + 1.0f);
++
+ 	const Texture output = texture(width, height, GL_RGBA8, false);
+-	draw("develop", output, { { "sum", sum }, { "tone", tone } });
++	draw("develop", output, { { "sum", sum }, { "tone", tone }, { "area", area }, { "lens", lens } });
+ 	glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, result);
+ 
+ 	return true;
+diff --git a/src/android/jpeg/raw_merge.h b/src/android/jpeg/raw_merge.h
+index 1b7c87b..fee6cdc 100644
+--- a/src/android/jpeg/raw_merge.h
++++ b/src/android/jpeg/raw_merge.h
+@@ -34,6 +34,9 @@ public:
+ 		unsigned int lensSize;
+ 		const uint8_t *tone;
+ 		unsigned int toneSize;
++
++		/* How much darker than normal the pictures were exposed, at least 1 */
++		float headroom;
+ 	};
+ 
+ 	struct Picture {
+diff --git a/src/ipa/libipa/agc_mean_luminance.cpp b/src/ipa/libipa/agc_mean_luminance.cpp
+index cdfca47..e055e4c 100644
+--- a/src/ipa/libipa/agc_mean_luminance.cpp
++++ b/src/ipa/libipa/agc_mean_luminance.cpp
+@@ -558,6 +558,11 @@ double AgcMeanLuminance::constraintClampGain(const Params &params, double gain)
+ 
+ 		double target = constraint.yTarget.eval(
+ 			constraint.yTarget.domain().clamp(lux));
++
++		/* The app asked for a darker picture, which has darker bright parts. */
++		if (constraint.bound == AgcConstraint::Bound::Lower)
++			target *= std::min(params.exposureCompensation, 1.0);
++
+ 		double newGain = target * params.yHist.bins() /
+ 				 params.yHist.interQuantileMean(constraint.qLo, constraint.qHi);
+ 
+diff --git a/src/ipa/softisp/algorithms/adjust.cpp b/src/ipa/softisp/algorithms/adjust.cpp
+index 42a1f0a..64c258d 100644
+--- a/src/ipa/softisp/algorithms/adjust.cpp
++++ b/src/ipa/softisp/algorithms/adjust.cpp
+@@ -124,17 +124,55 @@ void Adjust::prepare(IPAContext &context,
+ 	const float contrast = context.activeState.knobs.contrast.value_or(kDefaultContrast);
+ 	params->contrastExp = tan(std::clamp(contrast * M_PI_4, 0.0, M_PI_2 - 0.00001));
+ 
+-	if (toneGamma_ != params->gamma || toneContrast_ != params->contrastExp)
+-		updateTone(params);
++	const float headroom = frameContext.headroom;
++	if (toneGamma_ != params->gamma || toneContrast_ != params->contrastExp ||
++	    std::abs(headroom / toneHeadroom_ - 1.0f) > 0.005f)
++		updateTone(params, headroom);
+ }
+ 
+-void Adjust::updateTone(DebayerParams *params)
++/*
++ * Brighter by HEADROOM, except that what gets brighter than the knee is pressed
++ * together below 1.
++ */
++class Shoulder
++{
++public:
++	Shoulder(float headroom)
++		: headroom_(headroom)
++	{
++		/* The curvature for which the slope does not change at the knee */
++		float low = 1e-4f, high = 1e4f;
++		for (unsigned int i = 0; i < 60; i++) {
++			const float middle = std::sqrt(low * high);
++			const float excess = (1 - kKnee) * middle -
++					     std::log1p(middle * (headroom - kKnee));
++			(excess < 0 ? low : high) = middle;
++		}
++		bend_ = high;
++	}
++
++	float operator()(float value) const
++	{
++		value *= headroom_;
++		if (headroom_ < 1.01f || value <= kKnee)
++			return value;
++		return kKnee + (1 - kKnee) * std::log1p(bend_ * (value - kKnee)) /
++				       std::log1p(bend_ * (headroom_ - kKnee));
++	}
++
++private:
++	static constexpr float kKnee = 0.35f;
++
++	float headroom_;
++	float bend_;
++};
++
++void Adjust::updateTone(DebayerParams *params, float headroom)
+ {
+ 	constexpr unsigned int size = DebayerParams::kToneSize;
+ 	const bool useCurve = !toneCurve_.empty() && params->gamma == 1.0f / kDefaultGamma;
+ 
+-	for (unsigned int i = 0; i < size; i++) {
+-		float value = std::pow(i / (size - 1.0f), 2.0f);
++	auto tone = [&](float value) {
+ 		if (value < 0.5f)
+ 			value = 0.5f * std::pow(value / 0.5f, params->contrastExp);
+ 		else
+@@ -149,14 +187,25 @@ void Adjust::updateTone(DebayerParams *params)
+ 			value = std::pow(value, params->gamma);
+ 		}
+ 
+-		const unsigned int quantized = std::lround(std::clamp(value, 0.0f, 1.0f) * 65535);
+-		params->toneLut[i * 4] = quantized >> 8;
+-		params->toneLut[i * 4 + 1] = quantized & 0xff;
++		return std::clamp(value, 0.0f, 1.0f);
++	};
++	auto store = [](auto &table, unsigned int i, float value) {
++		const unsigned int quantized = std::lround(value * 65535);
++		table[i * 4] = quantized >> 8;
++		table[i * 4 + 1] = quantized & 0xff;
++	};
++
++	const Shoulder shoulder(headroom);
++	for (unsigned int i = 0; i < size; i++) {
++		const float value = std::pow(i / (size - 1.0f), 2.0f);
++		store(params->plainToneLut, i, tone(value));
++		store(params->toneLut, i, tone(std::min(shoulder(value), 1.0f)));
+ 	}
+ 
+ 	params->toneLutVersion++;
+ 	toneGamma_ = params->gamma;
+ 	toneContrast_ = params->contrastExp;
++	toneHeadroom_ = headroom;
+ }
+ 
+ void Adjust::process([[maybe_unused]] IPAContext &context,
+diff --git a/src/ipa/softisp/algorithms/adjust.h b/src/ipa/softisp/algorithms/adjust.h
+index c8cd913..6f4a52e 100644
+--- a/src/ipa/softisp/algorithms/adjust.h
++++ b/src/ipa/softisp/algorithms/adjust.h
+@@ -46,12 +46,13 @@ public:
+ 
+ private:
+ 	void applySaturation(Matrix<float, 3, 3> &ccm, float saturation);
+-	void updateTone(DebayerParams *params);
++	void updateTone(DebayerParams *params, float headroom);
+ 
+ 	/* Measured tone curve at equal steps, used in place of the default gamma */
+ 	std::vector<float> toneCurve_;
+ 	std::optional<float> toneGamma_;
+ 	float toneContrast_ = 0.0f;
++	float toneHeadroom_ = 0.0f;
+ 	/* Used unless the app asks for another */
+ 	std::optional<float> saturation_;
+ };
+diff --git a/src/ipa/softisp/algorithms/agc.cpp b/src/ipa/softisp/algorithms/agc.cpp
+index 46b09ef..b65582c 100644
+--- a/src/ipa/softisp/algorithms/agc.cpp
++++ b/src/ipa/softisp/algorithms/agc.cpp
+@@ -7,6 +7,9 @@
+ 
+ #include "agc.h"
+ 
++#include <algorithm>
++#include <cmath>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libipa/histogram.h>
+@@ -74,6 +77,7 @@ int Agc::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &co
+ {
+ 	const auto it = sensitivities_.find(context.sensorInfo.outputSize);
+ 	context.configuration.sensitivity = it != sensitivities_.end() ? it->second : 1.0;
++	measured_ = 0;
+ 
+ 	return agc_.configure(context.configuration.agc, context.activeState.agc, {
+ 		.sensorInfo = context.sensorInfo,
+@@ -92,6 +96,59 @@ void Agc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		  IPAFrameContext &frameContext, [[maybe_unused]] DebayerParams *params)
+ {
+ 	agc_.prepare(context.activeState.agc, frameContext.agc);
++	frameContext.nextHeadroom = context.activeState.headroom;
++}
++
++/*
++ * Expose darker when something bright would be lost. The development makes up
++ * for it, and photos bring out the dark parts again.
++ */
++void Agc::keepHighlights(IPAContext &context, IPAFrameContext &frameContext,
++			 const Histogram &histogram)
++{
++	/* The part of the picture that may be lost: small lamps, reflections */
++	constexpr double kLost = 0.005;
++	/* Brightness for the rest. White has less than 1, as blue is far from full. */
++	constexpr double kBright = 0.6;
++	constexpr double kFull = 0.78;
++	constexpr double kMaxHeadroom = 4.0;
++
++	auto &automatic = context.activeState.agc.automatic;
++	double &headroom = context.activeState.headroom;
++	const double used = frameContext.sensor.exposure * frameContext.sensor.gain;
++	const double full = automatic.exposure * automatic.gain;
++	if (!frameContext.agc.autoExposureEnabled || !frameContext.agc.autoGainEnabled ||
++	    used <= 0) {
++		headroom = 1.0;
++		return;
++	}
++
++	const double brightest = histogram.quantile(1.0 - kLost) / histogram.bins();
++	double wanted = brightest / kBright * full / used;
++	/* It may be far brighter than the sensor can tell. */
++	if (brightest > kFull)
++		wanted *= 1.5;
++	wanted = std::clamp(wanted, 1.0, kMaxHeadroom);
++
++	/* Slowly, and not for little: the preview should not pulse. */
++	constexpr unsigned int kStart = 10;
++	const double stops = std::log2(wanted / headroom);
++	if (measured_ < kStart) {
++		measured_++;
++		headroom *= std::exp2(stops * 0.7);
++	} else if (std::abs(stops) > 0.2) {
++		headroom *= std::exp2(std::clamp(stops * 0.15, -0.1, 0.1));
++	}
++	headroom = std::clamp(headroom, 1.0, kMaxHeadroom);
++
++	/* Less gain costs no light, so take from that first. */
++	const double minGain = context.configuration.agc.minAnalogueGain;
++	const double gain = std::max(automatic.gain / headroom, minGain);
++	const double exposure = full / headroom / gain;
++	automatic.gain = gain;
++	automatic.exposure = std::max<uint32_t>(std::lround(exposure),
++						context.configuration.agc.minExposureTime /
++							context.configuration.agc.lineDuration);
+ }
+ 
+ void Agc::process(IPAContext &context,
+@@ -130,6 +187,7 @@ void Agc::process(IPAContext &context,
+ 			.exposure = frameContext.sensor.exposure,
+ 			.gain = frameContext.sensor.gain,
+ 		}}, metadata);
++		keepHighlights(context, frameContext, yHist);
+ 	} else {
+ 		agc_.process(context.configuration.agc, context.activeState.agc, frameContext.agc, {}, metadata);
+ 	}
+diff --git a/src/ipa/softisp/algorithms/agc.h b/src/ipa/softisp/algorithms/agc.h
+index a9f4ebf..e0e3aea 100644
+--- a/src/ipa/softisp/algorithms/agc.h
++++ b/src/ipa/softisp/algorithms/agc.h
+@@ -13,6 +13,8 @@
+ 
+ #include <libcamera/geometry.h>
+ 
++#include <libipa/histogram.h>
++
+ #include "algorithm.h"
+ 
+ namespace libcamera {
+@@ -38,7 +40,11 @@ public:
+ 		     ControlList &metadata) override;
+ 
+ private:
++	void keepHighlights(IPAContext &context, IPAFrameContext &frameContext,
++			    const Histogram &histogram);
++
+ 	AgcAlgorithm agc_;
++	unsigned int measured_ = 0;
+ 	/* By size of the sensor mode */
+ 	std::map<Size, double> sensitivities_;
+ };
+diff --git a/src/ipa/softisp/algorithms/awb.cpp b/src/ipa/softisp/algorithms/awb.cpp
+index 2ceb21e..4809dc1 100644
+--- a/src/ipa/softisp/algorithms/awb.cpp
++++ b/src/ipa/softisp/algorithms/awb.cpp
+@@ -150,7 +150,7 @@ void Awb::prepare(IPAContext &context,
+ }
+ 
+ SoftIspAwbStats Awb::calculateRgbMeans(IPAContext &context,
+-				       const SwIspStats *stats) const
++				       const SwIspStats *stats, double headroom) const
+ {
+ 	if (!stats->valid)
+ 		return {};
+@@ -198,7 +198,7 @@ SoftIspAwbStats Awb::calculateRgbMeans(IPAContext &context,
+ 		RGB<double> mean{ { static_cast<double>(zone.sum[0]) / zone.samples - blackLevel * 4,
+ 				    static_cast<double>(zone.sum[1]) / zone.samples - blackLevel * 4,
+ 				    static_cast<double>(zone.sum[2]) / zone.samples - blackLevel * 4 } };
+-		if (mean.g() < kDarkest)
++		if (mean.g() < kDarkest / headroom)
+ 			continue;
+ 		if (!response.empty())
+ 			mean = mean / response[i];
+@@ -219,7 +219,7 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		  IPAFrameContext &frameContext, const SwIspStats *stats,
+ 		  ControlList &metadata)
+ {
+-	SoftIspAwbStats awbStats = calculateRgbMeans(context, stats);
++	SoftIspAwbStats awbStats = calculateRgbMeans(context, stats, frameContext.headroom);
+ 
+ 	awbAlgo_.process(context.activeState.awb, frameContext.awb, awbStats,
+ 			 kDefaultLux, metadata);
+diff --git a/src/ipa/softisp/algorithms/awb.h b/src/ipa/softisp/algorithms/awb.h
+index c92bdbf..b629c8c 100644
+--- a/src/ipa/softisp/algorithms/awb.h
++++ b/src/ipa/softisp/algorithms/awb.h
+@@ -49,7 +49,8 @@ public:
+ 
+ private:
+ 	SoftIspAwbStats calculateRgbMeans(IPAContext &context,
+-					  const SwIspStats *stats) const;
++					  const SwIspStats *stats,
++					  double headroom) const;
+ 
+ 	/*
+ 	 * There actually is no Q register format for SoftISP, but allow the
+diff --git a/src/ipa/softisp/ipa_context.h b/src/ipa/softisp/ipa_context.h
+index 60a9f97..ec23ee1 100644
+--- a/src/ipa/softisp/ipa_context.h
++++ b/src/ipa/softisp/ipa_context.h
+@@ -66,6 +66,8 @@ struct IPAActiveState {
+ 	ipa::awb::ActiveState awb;
+ 	ipa::ccm::ActiveState ccm;
+ 	ipa::agc::ActiveState agc;
++	/* How much darker than normal the sensor exposes, to keep bright parts */
++	double headroom = 1.0;
+ 	/* Pictures for which exposure stays after a change of the sensor mode */
+ 	unsigned int holdExposure = 0;
+ 
+@@ -102,6 +104,10 @@ struct IPAFrameContext : public FrameContext {
+ 	std::optional<float> saturation;
+ 	/* Applied when the picture is developed, on top of the sensor's */
+ 	double digitalGain = 1.0;
++	/* How much darker than normal it was exposed */
++	double headroom = 1.0;
++	/* The same for the settings that were chosen with this picture */
++	double nextHeadroom = 1.0;
+ 	ipa::lsc::FrameContext lsc;
+ };
+ 
+diff --git a/src/ipa/softisp/softisp.cpp b/src/ipa/softisp/softisp.cpp
+index 64f8f4d..17b90fe 100644
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <deque>
+ #include <stdint.h>
+ #include <sys/mman.h>
+ 
+@@ -72,7 +73,7 @@ public:
+ 	void stop() override;
+ 
+ 	void queueRequest(const uint32_t frame, const ControlList &controls) override;
+-	void computeParams(const uint32_t frame) override;
++	void computeParams(const uint32_t frame, const ControlList &sensorControls) override;
+ 	void processStats(const uint32_t frame, const uint32_t bufferId,
+ 			  const ControlList &sensorControls) override;
+ 
+@@ -88,6 +89,15 @@ private:
+ 	/* Local parameter storage */
+ 	struct IPAContext context_;
+ 	int32_t lensPosition_ = -1;
++
++	/* The last settings for the sensor, which take some frames to arrive */
++	struct Exposure {
++		uint32_t exposure;
++		double gain;
++		double headroom;
++	};
++	static constexpr unsigned int kExposures = 8;
++	std::deque<Exposure> exposures_;
+ 	std::optional<std::chrono::steady_clock::time_point> lastStats_;
+ };
+ 
+@@ -184,6 +194,7 @@ int IPASoftIsp::init(const IPASettings &settings,
+ 		params_->lscLutVersion = 0;
+ 		params_->lscLut = DebayerParams::identityLscLut;
+ 		params_->toneLutVersion = 0;
++		params_->headroom = 1.0;
+ 		params_->focusing = false;
+ 		/* combinedMatrix is reset for each frame. */
+ 	}
+@@ -247,6 +258,7 @@ int IPASoftIsp::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCo
+ 	}
+ 	lensPosition_ = -1;
+ 	context_.frameContexts.clear();
++	exposures_.clear();
+ 
+ 	for (const auto &algo : algorithms()) {
+ 		int ret = algo->configure(context_, configInfo);
+@@ -256,6 +268,7 @@ int IPASoftIsp::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCo
+ 
+ 	if (resume) {
+ 		context_.activeState.awb = previous.awb;
++		context_.activeState.headroom = previous.headroom;
+ 
+ 		/* The pictures of a photo are merged, so they get the same exposure. */
+ 		constexpr unsigned int kHoldExposure = 8;
+@@ -274,6 +287,9 @@ int IPASoftIsp::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCo
+ 		*startControls = ControlList(context_.sensorControls);
+ 		agc::prepareControls(*startControls, context_.camHelper.get(),
+ 				     automatic.exposure, automatic.gain);
++		const auto [exposure, gain] =
++			agc::extractControls(*startControls, context_.camHelper.get());
++		exposures_.push_back({ exposure, gain, previous.headroom });
+ 	}
+ 
+ 	*ipaControls = { ControlInfoMap::Map(context_.ctrlMap), controls::controls };
+@@ -299,11 +315,17 @@ void IPASoftIsp::queueRequest(const uint32_t frame, const ControlList &controls)
+ 		algo->queueRequest(context_, frame, frameContext, controls);
+ }
+ 
+-void IPASoftIsp::computeParams(const uint32_t frame)
++void IPASoftIsp::computeParams(const uint32_t frame, const ControlList &sensorControls)
+ {
+ 	context_.activeState.combinedMatrix = Matrix<float, 3, 3>::identity();
+ 
+ 	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
++	std::tie(frameContext.sensor.exposure, frameContext.sensor.gain) =
++		agc::extractControls(sensorControls, context_.camHelper.get());
++	for (const Exposure &one : exposures_)
++		if (one.exposure == frameContext.sensor.exposure && one.gain == frameContext.sensor.gain)
++			frameContext.headroom = one.headroom;
++
+ 	for (const auto &algo : algorithms())
+ 		algo->prepare(context_, frame, frameContext, params_);
+ 	params_->combinedMatrix = context_.activeState.combinedMatrix;
+@@ -326,6 +348,7 @@ void IPASoftIsp::processStats(const uint32_t frame,
+ 	ControlList metadata(controls::controls);
+ 	for (const auto &algo : algorithms())
+ 		algo->process(context_, frame, frameContext, stats_, metadata);
++	params_->headroom = frameContext.headroom;
+ 	metadata.set(controls::draft::DevelopParams,
+ 		     std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(params_),
+ 					      sizeof(*params_)));
+@@ -335,6 +358,11 @@ void IPASoftIsp::processStats(const uint32_t frame,
+ 	agc::prepareControls(ctrls, context_.camHelper.get(),
+ 			     frameContext.agc.exposure, frameContext.agc.gain);
+ 
++	const auto [exposure, gain] = agc::extractControls(ctrls, context_.camHelper.get());
++	exposures_.push_back({ exposure, gain, frameContext.nextHeadroom });
++	if (exposures_.size() > kExposures)
++		exposures_.pop_front();
++
+ 	/* The frame rate, within the limits that the app has set */
+ 	const auto vblank = context_.sensorControls.find(V4L2_CID_VBLANK);
+ 	if (vblank != context_.sensorControls.end())
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 86607be..76dd3c4 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1165,7 +1165,8 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 			 * already here.
+ 			 */
+ 			swIsp_->queueBuffers(request->sequence(), buffer,
+-					     conversionQueue_.front().outputs, halfSize);
++					     conversionQueue_.front().outputs, halfSize,
++					     delayedCtrls_->get(request->sequence()));
+ 		}
+ 
+ 		conversionQueue_.pop();
+@@ -1224,6 +1225,9 @@ void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
+ 
+ 	/* Complete the buffer and the request. */
+ 	Request *request = buffer->request();
++	SimpleFrameInfo *info = frameInfo_.find(request->sequence());
++	if (info && buffer->metadata().status == FrameMetadata::FrameCancelled)
++		info->metadataProcessed = true;	/* There will be none. */
+ 	if (pipe->completeBuffer(request, buffer))
+ 		tryCompleteRequest(request);
+ }
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index 6920c61..404d3a9 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -395,7 +395,7 @@ bool SoftwareIsp::supportsHalfSize() const
+  */
+ int SoftwareIsp::queueBuffers(uint32_t frame, FrameBuffer *input,
+ 			      const std::map<const Stream *, FrameBuffer *> &outputs,
+-			      bool halfSize)
++			      bool halfSize, const ControlList &sensorControls)
+ {
+ 	/*
+ 	 * Validate the outputs as a sanity check: at least one output is
+@@ -417,7 +417,7 @@ int SoftwareIsp::queueBuffers(uint32_t frame, FrameBuffer *input,
+ 
+ 	for (const auto &[stream, buffer] : outputs) {
+ 		queuedOutputBuffers_.push_back(buffer);
+-		process(frame, input, buffer, halfSize);
++		process(frame, input, buffer, halfSize, sensorControls);
+ 	}
+ 
+ 	return 0;
+@@ -452,6 +452,9 @@ void SoftwareIsp::stop()
+ 	if (!ispWorkerThread_.isRunning())
+ 		return;
+ 
++	/* Frames without parameters yet are cancelled below. */
++	pending_.clear();
++
+ 	debayer_->invokeMethod(&Debayer::stop,
+ 			       ConnectionTypeBlocking);
+ 
+@@ -481,14 +484,14 @@ void SoftwareIsp::stop()
+  * \param[in] input The input framebuffer
+  * \param[out] output The framebuffer to write the processed frame to
+  * \param[in] halfSize Make a picture of half the width and height
++ * \param[in] sensorControls What the sensor used for this frame
+  */
+ void SoftwareIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output,
+-			  bool halfSize)
++			  bool halfSize, const ControlList &sensorControls)
+ {
+-	ipa_->computeParams(frame);
+-	debayerParams_.halfSize = halfSize;
+-	debayer_->invokeMethod(&Debayer::process,
+-			       ConnectionTypeQueued, frame, input, output, debayerParams_);
++	/* Goes on in saveIspParams(), as the IPA runs in another thread */
++	pending_.push_back({ frame, input, output, halfSize });
++	ipa_->computeParams(frame, sensorControls);
+ }
+ 
+ /**
+@@ -520,6 +523,14 @@ void SoftwareIsp::phaseReady(FrameBuffer *buffer)
+ void SoftwareIsp::saveIspParams([[maybe_unused]] uint32_t frame)
+ {
+ 	debayerParams_ = *sharedParams_;
++
++	if (pending_.empty())
++		return;
++	const Pending next = pending_.front();
++	pending_.pop_front();
++	debayerParams_.halfSize = next.halfSize;
++	debayer_->invokeMethod(&Debayer::process, ConnectionTypeQueued, next.frame,
++			       next.input, next.output, debayerParams_);
+ }
+ 
+ void SoftwareIsp::setSensorCtrls(const ControlList &sensorControls)

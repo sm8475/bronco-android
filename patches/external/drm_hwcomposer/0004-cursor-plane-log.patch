@@ -1,0 +1,34 @@
+Report an unused cursor plane once and not for every frame.
+
+SM8475 has more cursor planes than a CRTC can use. The planes are looked up for
+each frame, so the warning filled a third of Android's log.
+
+--- a/drm/DrmDisplayPipeline.cpp
++++ b/drm/DrmDisplayPipeline.cpp
+@@ -16,6 +16,8 @@
+ 
+ #include "DrmDisplayPipeline.h"
+ 
++#include <atomic>
++
+ #include "compositor/CompositionPlanner.h"
+ #include "drm/DrmAtomicCommitSink.h"
+ #include "drm/DrmConnector.h"
+@@ -155,10 +157,13 @@
+         }
+       } else if (plane->GetType() == DRM_PLANE_TYPE_CURSOR) {
+         if (cursor) {
+-          ALOGW(
+-              "Encountered multiple cursor planes for CRTC %d. Ignoring "
+-              "plane %d",
+-              crtc->Get()->GetId(), plane->GetId());
++          static std::atomic_flag reported = ATOMIC_FLAG_INIT;
++          if (!reported.test_and_set()) {
++            ALOGW(
++                "Encountered multiple cursor planes for CRTC %d. Ignoring "
++                "plane %d. Not reported again.",
++                crtc->Get()->GetId(), plane->GetId());
++          }
+         } else {
+           cursor = plane->BindPipeline(this, true);
+         }

@@ -1,0 +1,54 @@
+Subject: [PATCH] softisp: af: focus on one thing, and exactly
+
+Things a little apart were averaged, and the lens stopped between them. Photos accept
+a smaller error now. Videos keep the wider limits, as each move shows there.
+
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index 8edd3e6..4c025c3 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -48,9 +48,12 @@ constexpr unsigned int kPhaseAway = 3;
+ /* Contrast takes over when the phase is not clear for so long. */
+ constexpr unsigned int kPhaseUnclear = 10;
+ /* In focus is closer than this share of the range... */
+-constexpr double kPhaseNear = 0.03;
++constexpr double kPhaseNear = 0.012;
+ /* ...and out of focus farther than this. */
+-constexpr double kPhaseFar = 0.05;
++constexpr double kPhaseFar = 0.025;
++/* In videos a small error is better than a move that shows. */
++constexpr double kPhaseNearSmooth = 0.03;
++constexpr double kPhaseFarSmooth = 0.05;
+ /* A smaller error shows in the average of so many frames, and is worth a small move. */
+ constexpr unsigned int kPhaseRest = 15;
+ /* Go this much of the way. The rest is measured better from there. */
+@@ -676,14 +679,14 @@ bool Af::track(IPAContext &context, uint32_t frame, const SwIspStats *stats)
+ 
+ 		rested_++;
+ 		drift_ += (way - drift_) / std::min(rested_, kPhaseRest);
+-		if (rested_ >= kPhaseRest && std::abs(drift_) > range * kPhaseNear) {
++		if (rested_ >= kPhaseRest && std::abs(drift_) > range * (smooth_ ? kPhaseNearSmooth : kPhaseNear)) {
+ 			go(context, frame, *position + std::lround(drift_));
+ 			arrive(context);
+ 			return true;
+ 		}
+ 
+ 		/* The same way each time, or it is only noise. */
+-		if (std::abs(way) < range * kPhaseFar || (away_ && way * way_ < 0)) {
++		if (std::abs(way) < range * (smooth_ ? kPhaseFarSmooth : kPhaseFar) || (away_ && way * way_ < 0)) {
+ 			away_ = 0;
+ 			return true;
+ 		}
+diff --git a/src/ipa/softisp/algorithms/phase_focus.cpp b/src/ipa/softisp/algorithms/phase_focus.cpp
+index 04d0857..d7350d7 100644
+--- a/src/ipa/softisp/algorithms/phase_focus.cpp
++++ b/src/ipa/softisp/algorithms/phase_focus.cpp
+@@ -29,7 +29,7 @@ constexpr double kExact = 0.02;
+ /* ...and one with a larger error than this says nothing. */
+ constexpr double kUnclear = 0.1;
+ /* Cells this close together are of the same thing. */
+-constexpr double kTogether = 0.07;
++constexpr double kTogether = 0.035;
+ /* The lens cannot go there. A match that says so is a wrong one. */
+ constexpr double kOutside = 0.05;
+ /* This share of the picture has to be clear. */

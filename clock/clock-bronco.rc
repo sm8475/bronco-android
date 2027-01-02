@@ -1,0 +1,19 @@
+# The date while the phone is off. Set before Android's own services start.
+on post-fs-data
+    mkdir /data/vendor/time 0700 system system
+    exec_start vendor.clock-restore
+    start vendor.clock-watch
+
+service vendor.clock-restore /vendor/bin/bronco-clock restore /data/vendor/time/rtc-offset
+    user system
+    group system
+    capabilities SYS_TIME
+    disabled
+    oneshot
+    stdio_to_kmsg
+
+service vendor.clock-watch /vendor/bin/bronco-clock watch /data/vendor/time/rtc-offset
+    user system
+    group system
+    disabled
+    stdio_to_kmsg

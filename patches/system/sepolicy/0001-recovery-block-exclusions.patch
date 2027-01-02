@@ -1,0 +1,22 @@
+--- a/private/recovery.te
++++ b/private/recovery.te
+@@ -135,7 +135,7 @@
+   # Required to e.g. wipe userdata/cache.
+   allow recovery device:dir r_dir_perms;
+   allow recovery block_device:dir r_dir_perms;
+-  allow recovery { dev_type -apex_dm_device }:blk_file rw_file_perms;
++  allow recovery { dev_type -apex_dm_device ifdef(`recovery_block_exclusions', `recovery_block_exclusions') }:blk_file rw_file_perms;
+   allowxperm recovery { userdata_block_device metadata_block_device cache_block_device }:blk_file ioctl BLKPBSZGET;
+ 
+   # GUI
+--- a/private/fastbootd.te
++++ b/private/fastbootd.te
+@@ -130,7 +130,7 @@
+     allow fastbootd cache_file:dir search;
+     allow fastbootd proc_filesystems:file { getattr open read };
+     allow fastbootd self:capability sys_rawio;
+-    allowxperm fastbootd dev_type:blk_file ioctl BLKROSET;
++    allowxperm fastbootd { dev_type ifdef(`recovery_block_exclusions', `recovery_block_exclusions') }:blk_file ioctl BLKROSET;
+     allow fastbootd overlayfs_file:dir { create_dir_perms mounton };
+     allow fastbootd {
+       system_file_type

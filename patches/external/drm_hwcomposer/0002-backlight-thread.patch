@@ -1,0 +1,83 @@
+Write the brightness from its own thread.
+
+A brightness command to the panel takes about 14 ms, two frames at 144 Hz. The
+composer waited for it, so frames were lost while the slider moved. Only the
+newest value counts, so older ones are skipped.
+
+--- a/utils/SysfsBacklightController.cpp
++++ b/utils/SysfsBacklightController.cpp
+@@ -16,9 +16,12 @@
+ 
+ #include "SysfsBacklightController.h"
+ 
++#include <condition_variable>
+ #include <limits>
+ #include <linux/fb.h>
++#include <mutex>
+ #include <set>
++#include <thread>
+ 
+ #include <android-base/file.h>
+ #include <android-base/parseint.h>
+@@ -35,14 +38,61 @@
+ 
+ class FsBacklightFileInterface : public BacklightFileInterface {
+  public:
++  FsBacklightFileInterface() : thread_([this] { Run(); }) {
++  }
++  ~FsBacklightFileInterface() override {
++    {
++      const std::lock_guard lock(mutex_);
++      exit_ = true;
++    }
++    wake_.notify_all();
++    thread_.join();
++  }
+   bool ReadFileToString(const std::string &path,
+                         std::string *content) override {
+     return ::android::base::ReadFileToString(path, content);
+   }
+   bool WriteStringToFile(const std::string &content,
+                          const std::string &path) override {
++    std::unique_lock lock(mutex_);
++    if (::android::base::EndsWith(path, "/brightness")) {
++      content_ = content;
++      path_ = path;
++      wake_.notify_all();
++      return true;
++    }
++    // Power changes stay in order with the brightness.
++    wake_.wait(lock, [this] { return path_.empty() && !busy_; });
+     return ::android::base::WriteStringToFile(content, path);
+   }
++
++ private:
++  void Run() {
++    std::unique_lock lock(mutex_);
++    for (;;) {
++      wake_.wait(lock, [this] { return exit_ || !path_.empty(); });
++      if (path_.empty())
++        return;
++      const std::string content = std::move(content_);
++      const std::string path = std::move(path_);
++      path_.clear();
++      busy_ = true;
++      lock.unlock();
++      if (!::android::base::WriteStringToFile(content, path))
++        ALOGE("Failed to set brightness to %s (%d)", content.c_str(), errno);
++      lock.lock();
++      busy_ = false;
++      wake_.notify_all();
++    }
++  }
++
++  std::mutex mutex_;
++  std::condition_variable wake_;
++  std::string content_;
++  std::string path_;
++  bool busy_ = false;
++  bool exit_ = false;
++  std::thread thread_;
+ };
+ 
+ }  // namespace

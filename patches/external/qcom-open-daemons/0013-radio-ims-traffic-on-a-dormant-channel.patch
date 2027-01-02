@@ -1,0 +1,119 @@
+Subject: [PATCH] radio-hal: a resting radio channel can carry IMS traffic
+
+The first packet wakes it. Outgoing calls were reported as failed. Also
+accept SMS traffic.
+---
+diff --git a/crates/qmi/src/wds.rs b/crates/qmi/src/wds.rs
+index 3a30794..9e659ba 100644
+--- a/crates/qmi/src/wds.rs
++++ b/crates/qmi/src/wds.rs
+@@ -22,7 +22,6 @@ use std::time::Duration;
+ pub mod msg {
+     pub const START_NETWORK: u16 = 0x0020;
+     pub const STOP_NETWORK: u16 = 0x0021;
+-    pub const GET_DORMANCY_STATUS: u16 = 0x0030;
+     /// Request and indication.
+     pub const PACKET_SERVICE_STATUS: u16 = 0x0022;
+     pub const GET_PROFILE_LIST: u16 = 0x002a;
+@@ -515,18 +514,11 @@ impl<T: Transport> Wds<T> {
+         Ok(CurrentSettings::parse(&m)?)
+     }
+ 
+-    /// Read the existing bearer without forcing a dormant channel awake.
+-    pub fn traffic_active(&mut self, timeout: Duration) -> Result<bool, Error> {
+-        let start = std::time::Instant::now();
+-        let packet = self.client.call(msg::PACKET_SERVICE_STATUS, &[], timeout)?;
+-        if packet.require::<u8>(0x01)? != 2 {
+-            return Ok(false);
+-        }
+-        let Some(left) = timeout.checked_sub(start.elapsed()) else {
+-            return Ok(false);
+-        };
+-        let channel = self.client.call(msg::GET_DORMANCY_STATUS, &[], left)?;
+-        Ok(channel.require::<u8>(0x01)? == 2)
++    /// Whether the call is up. Its radio channel may be dormant: the next
++    /// packet wakes it.
++    pub fn is_connected(&mut self, timeout: Duration) -> Result<bool, Error> {
++        let m = self.client.call(msg::PACKET_SERVICE_STATUS, &[], timeout)?;
++        Ok(m.require::<u8>(0x01)? == connection_status::CONNECTED)
+     }
+ }
+ 
+@@ -740,20 +732,11 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn traffic_requires_both_connected_and_active() {
+-        for (packet, channel, expected) in [(2, 2, true), (2, 1, false), (1, 2, false), (2, 0, false)] {
+-            let mock = Mock::default();
+-            mock.respond_with(move |_, req| {
+-                let h = Header::decode(req).unwrap();
+-                let state = match h.msg_id {
+-                    msg::PACKET_SERVICE_STATUS => packet,
+-                    msg::GET_DORMANCY_STATUS if packet == 2 => channel,
+-                    _ => panic!("unexpected request"),
+-                };
+-                vec![(SERVER, response(h.txn_id, h.msg_id, &[1, 1, 0, state]))]
+-            });
+-            let mut wds = Wds::new(Client::new(&mock, SERVER));
+-            assert_eq!(wds.traffic_active(T).unwrap(), expected);
++    fn is_connected() {
++        for (state, want) in [(1, false), (2, true), (3, false)] {
++            let mock = service(vec![(msg::PACKET_SERVICE_STATUS, vec![1, 1, 0, state], vec![])]);
++            let mut w = Wds::new(Client::new(&mock, SERVER));
++            assert_eq!(w.is_connected(T).unwrap(), want);
+         }
+     }
+ 
+diff --git a/daemons/radio-hal/src/hal/ims.rs b/daemons/radio-hal/src/hal/ims.rs
+index e7510c8..16859cd 100644
+--- a/daemons/radio-hal/src/hal/ims.rs
++++ b/daemons/radio-hal/src/hal/ims.rs
+@@ -95,7 +95,7 @@ impl a::IRadioIms::IRadioIms for RadioIms {
+         use a::ImsCall::Direction::Direction;
+         let rat = match radio_technology(network) {
+             Some(rat)
+-                if matches!(kind, Traffic::REGISTRATION | Traffic::VOICE)
++                if matches!(kind, Traffic::REGISTRATION | Traffic::SMS | Traffic::VOICE)
+                     && matches!(direction, Direction::INCOMING | Direction::OUTGOING) =>
+             {
+                 rat
+diff --git a/daemons/radio-hal/src/radio/ims.rs b/daemons/radio-hal/src/radio/ims.rs
+index 507234f..493c7c5 100644
+--- a/daemons/radio-hal/src/radio/ims.rs
++++ b/daemons/radio-hal/src/radio/ims.rs
+@@ -120,7 +120,7 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
+             && call.legs.iter_mut().all(|leg| {
+                 TIMEOUT
+                     .checked_sub(start.elapsed())
+-                    .is_some_and(|left| leg.wds.traffic_active(left).unwrap_or(false))
++                    .is_some_and(|left| leg.wds.is_connected(left).unwrap_or(false))
+             });
+         self.process_data();
+         if !active || self.ims_cid() != Some(cid) || (voice && self.ims.voice_cid != Some(cid)) {
+diff --git a/daemons/radio-hal/src/radio.rs b/daemons/radio-hal/src/radio.rs
+index ca4e58e..434f83d 100644
+--- a/daemons/radio-hal/src/radio.rs
++++ b/daemons/radio-hal/src/radio.rs
+@@ -5707,10 +5707,9 @@ mod data_tests {
+         assert!(!r.start_ims(1, false));
+         r.data.calls[0].result.pcscf.push("192.0.2.1".into());
+         let w = d.wds_svc(0);
+-        w.reply(wds::msg::PACKET_SERVICE_STATUS, ok(&[1, 1, 0, 2]));
+-        w.reply(wds::msg::GET_DORMANCY_STATUS, ok(&[1, 1, 0, 1]));
++        w.reply(wds::msg::PACKET_SERVICE_STATUS, ok(&[1, 1, 0, 1]));
+         assert!(!r.start_ims(1, false));
+-        w.reply(wds::msg::GET_DORMANCY_STATUS, ok(&[1, 1, 0, 2]));
++        w.reply(wds::msg::PACKET_SERVICE_STATUS, ok(&[1, 1, 0, 2]));
+         assert!(r.start_ims(1, false));
+         assert!(!r.start_ims(2, true));
+         assert!(r.ims_registration(true));
+@@ -5722,7 +5721,7 @@ mod data_tests {
+     fn failed_ims_modification_keeps_the_existing_session() {
+         let (_m, d, mut r) = active_ims();
+         r.callbacks().clear();
+-        d.wds_svc(0).reply(wds::msg::GET_DORMANCY_STATUS, ok(&[1, 1, 0, 1]));
++        d.wds_svc(0).reply(wds::msg::PACKET_SERVICE_STATUS, ok(&[1, 1, 0, 1]));
+         assert!(!r.start_ims(2, true));
+         assert!(r.callbacks().log().is_empty());
+         assert!(r.ims_registration(false));

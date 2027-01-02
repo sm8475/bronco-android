@@ -1,0 +1,20 @@
+# Starts the modem. It only reads partitions; rmtfs writes the modem's own.
+bronco_script(bronco_modem)
+allow bronco_modem block_device:dir r_dir_perms;
+allow bronco_modem block_device:lnk_file r_file_perms;
+allow bronco_modem persist_ro_block_device:blk_file r_file_perms;
+allow bronco_modem modem_block_device:blk_file getattr;
+allow bronco_modem sysfs_remoteproc:dir r_dir_perms;
+allow bronco_modem sysfs_remoteproc:file rw_file_perms;
+allow bronco_modem sysfs_remoteproc:lnk_file r_file_perms;
+allow bronco_modem mnt_vendor_file:dir search;
+allow bronco_modem vendor_modem_ram_file:dir create_dir_perms;
+allow bronco_modem vendor_modem_ram_file:{ file lnk_file } create_file_perms;
+allow bronco_modem vendor_modem_data_file:dir create_dir_perms;
+allow bronco_modem vendor_modem_data_file:file create_file_perms;
+r_dir_file(bronco_modem, vendor_fsg_file)
+r_dir_file(bronco_modem, vendor_persist_ro_file)
+set_prop(bronco_modem, vendor_bronco_prop)
+get_prop(bronco_modem, init_service_status_prop)
+get_prop(bronco_modem, bootloader_prop)
+allowxperm bronco_modem persist_ro_block_device:blk_file ioctl BLKROGET;

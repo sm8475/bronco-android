@@ -1,0 +1,28 @@
+on property:init.svc.vendor.modules=stopped
+    start camera-modules
+
+on property:vendor.bronco.camera=ready
+    start vendor.camera-provider
+
+# No light without the service that watches it.
+on property:init.svc.vendor.camera-provider=restarting
+    write /sys/class/leds/white:flash/brightness 0
+
+on property:init.svc.vendor.camera-provider=stopped
+    write /sys/class/leds/white:flash/brightness 0
+
+# Wait for the cameras. The sensors stay off until a camera is opened.
+service camera-modules /vendor/bin/camera-modules
+    user root
+    group root
+    disabled
+    oneshot
+
+service vendor.camera-provider /vendor/bin/hw/android.hardware.camera.provider-service.bronco
+    class hal
+    disabled
+    user cameraserver
+    group audio camera input drmrpc system
+    setenv LIBCAMERA_LOG_FILE syslog
+    setenv LIBCAMERA_LOG_LEVELS *:INFO
+    task_profiles CameraServiceCapacity CameraServicePerformance

@@ -1,0 +1,114 @@
+Subject: [PATCH] android: sharpen photos in linear light
+
+Sharpen the merged raw pictures while they are developed, where the noise that is
+left is known, and no more after the noise reduction. Flat areas get less grain,
+and edges no seams.
+
+diff --git a/src/android/jpeg/denoise.cpp b/src/android/jpeg/denoise.cpp
+index 3f0a73d..56f1065 100644
+--- a/src/android/jpeg/denoise.cpp
++++ b/src/android/jpeg/denoise.cpp
+@@ -186,7 +186,8 @@ inline void addSimilar(const int16_t *__restrict r, const int16_t *__restrict b,
+ 
+ } /* namespace */
+ 
+-void denoise(uint8_t *rgbx, unsigned int width, unsigned int height, float gain)
++void denoise(uint8_t *rgbx, unsigned int width, unsigned int height, float gain,
++	     bool sharpen)
+ {
+ 	const unsigned int columns = width / kBlock;
+ 	const unsigned int rows = height / kBlock;
+@@ -274,7 +275,7 @@ void denoise(uint8_t *rgbx, unsigned int width, unsigned int height, float gain)
+ 						   expected * 2.2f * tint, expected * 20.0f * tint));
+ 		keepLuma[g] = keepTable(std::clamp(lumaNoise[g] * (0.14f + 0.06f * noisy),
+ 						   expected * (0.35f + 0.25f * noisy), expected * 1.8f),
+-					 kSharpen - 0.4f * noisy);
++					 sharpen ? kSharpen - 0.4f * noisy : 0.0f);
+ 		keepCoarse[g] = keepTable(std::clamp(lumaNoise[g] * (0.05f + 0.07f * noisy),
+ 						     expected * (0.12f + 0.28f * noisy), expected * 1.5f));
+ 	}
+diff --git a/src/android/jpeg/denoise.h b/src/android/jpeg/denoise.h
+index 103bb64..956c150 100644
+--- a/src/android/jpeg/denoise.h
++++ b/src/android/jpeg/denoise.h
+@@ -8,8 +8,9 @@
+ #include <stdint.h>
+ 
+ /*
+- * Lower the noise and sharpen the detail of a picture with four bytes per pixel,
++ * Lower the noise and, with SHARPEN, sharpen the detail of a picture with four bytes per pixel,
+  * the first three being red, green and blue. The strength follows the noise in
+  * the picture, within limits that the analogue gain of the sensor sets.
+  */
+-void denoise(uint8_t *rgbx, unsigned int width, unsigned int height, float gain);
++void denoise(uint8_t *rgbx, unsigned int width, unsigned int height, float gain,
++	     bool sharpen);
+diff --git a/src/android/jpeg/post_processor_jpeg.cpp b/src/android/jpeg/post_processor_jpeg.cpp
+index d1f22ed..80e72ec 100644
+--- a/src/android/jpeg/post_processor_jpeg.cpp
++++ b/src/android/jpeg/post_processor_jpeg.cpp
+@@ -257,7 +257,8 @@ PostProcessorJpeg::scaleSource(Camera3RequestDescriptor::StreamBuffer *streamBuf
+ 		return {};
+ 
+ 	const auto start = std::chrono::steady_clock::now();
+-	denoise(scaled_.data(), streamSize_.width, streamSize_.height, gain);
++	/* Raw pictures were sharpened as they were developed. */
++	denoise(scaled_.data(), streamSize_.width, streamSize_.height, gain, !raw);
+ 	if (!raw)
+ 		brightenShadows(scaled_.data(), streamSize_.width, streamSize_.height, gain);
+ 	LOG(JPEG, Info) << "Finished at noise like gain " << gain << " in "
+diff --git a/src/android/jpeg/raw_merge.cpp b/src/android/jpeg/raw_merge.cpp
+index fa22390..91a2d40 100644
+--- a/src/android/jpeg/raw_merge.cpp
++++ b/src/android/jpeg/raw_merge.cpp
+@@ -324,6 +324,42 @@ uniform mat3 colour;
+ uniform float leastLight;
+ uniform float mostStops;
+ 
++float lightAt(ivec2 p)
++{
++	vec4 v = texelFetch(sum, clamp(p, ivec2(0), size - 1), 0);
++	return dot(v.rgb, vec3(0.25, 0.5, 0.25)) / v.a;
++}
++
++/*
++ * Lens and pixels blur edges a little. Undo that where a detail is stronger than
++ * the noise that is left, without going far beyond what is around it.
++ */
++float sharpen(ivec2 p, vec4 v)
++{
++	const float weights[3] = float[](6.0, 4.0, 1.0);
++	float centre = lightAt(p);
++	float low = centre, high = centre, blurred = 0.0;
++	for (int y = -2; y <= 2; y++) {
++		for (int x = -2; x <= 2; x++) {
++			float value = lightAt(p + ivec2(x, y));
++			blurred += value * weights[abs(x)] * weights[abs(y)] / 256.0;
++			if (abs(x) <= 1 && abs(y) <= 1) {
++				low = min(low, value);
++				high = max(high, value);
++			}
++		}
++	}
++
++	vec3 gain = allGains(gl_FragCoord.xy / vec2(size));
++	vec3 variance = (noise.x * max(v.rgb / v.a, 0.0) + noise.y * gain) * gain / v.a;
++	float noisy = dot(variance, vec3(0.0625, 0.25, 0.0625));
++	float detail = centre - blurred;
++	float wanted = centre + 2.0 * detail * detail * detail / (detail * detail + 16.0 * noisy + 1e-9);
++	float room = (high - low) * 0.1;
++	wanted = clamp(wanted, low - room, high + room);
++	return clamp((wanted + 0.002) / (max(centre, 0.0) + 0.002), 0.5, 2.0);
++}
++
+ /* See DebayerParams::toneLut. */
+ float curve(float value)
+ {
+@@ -336,6 +372,7 @@ void main()
+ 	vec4 v = texelFetch(sum, ivec2(gl_FragCoord.xy), 0);
+ 	float white = whiteAt(gl_FragCoord.xy / vec2(size));
+ 	vec3 rgb = clamp(colour * clamp(v.rgb / v.a, 0.0, white), 0.0, white);
++	rgb = min(rgb * sharpen(ivec2(gl_FragCoord.xy), v), white);
+ 	float stops = log2(max(dot(rgb, vec3(0.299, 0.587, 0.114)), leastLight));
+ 	vec2 line = texture(area, gl_FragCoord.xy / vec2(size)).rg;
+ 	rgb = min(rgb * exp2(clamp(line.x * stops + line.y, -2.0, mostStops)), 1.0);

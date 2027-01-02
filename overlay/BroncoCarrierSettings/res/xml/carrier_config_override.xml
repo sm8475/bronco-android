@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<carrier_config>
+    <!-- ImsStack has no emergency calls here: dial them through IRadioVoice. -->
+    <boolean name="carrier_use_ims_first_for_emergency_bool" value="false" />
+</carrier_config>

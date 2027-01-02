@@ -1,0 +1,373 @@
+Subject: [PATCH] ipa: softisp: af: fewer and gentler scans
+
+A scan that ran while the phone moved can choose a position that is sharp
+nowhere, and the blurred picture then became the reference. Compare the picture
+after the scan with what the scan measured at that position, and scan again if
+it differs.
+
+A hand moves all the time, so a scene that moved is no reason for another scan.
+Look instead whether the picture gets worse a little to both sides of the
+result, which takes a few small steps that nobody sees.
+
+Begin a scan with small steps: they show the better side before the picture
+blurs much. Do not start one while the camera swings, and do not repeat it when
+there was nothing to focus on.
+
+Also forget the old scene when the camera starts again. With a known position,
+or after a change of the focus area, the weights of the old map did not match
+the new cells, which stopped the camera service.
+---
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index bab3931..19476ed 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -58,6 +58,24 @@ constexpr double kChangedShare = 0.35;
+ constexpr double kBrightnessChange = 1.4;
+ /* ...and sharpness differs by less than this between two measurements. */
+ constexpr double kStill = 1.1;
++/* Do not wait for that any longer than this. */
++constexpr unsigned int kLongChangedCount = 8;
++
++/*
++ * The scene may move during a scan, which makes its result worthless. Scan again
++ * when this share of the picture differs from what the scan saw at the position
++ * it chose, by more than this, but only so often in a row.
++ */
++constexpr double kWrongShare = 0.35;
++constexpr double kWrong = 1.5;
++constexpr unsigned int kRetries = 5;
++/* When there was nothing to focus on, one more look is enough. */
++constexpr unsigned int kEmptyRetries = 1;
++/* The scene moved if this much of the picture became this much brighter or darker. */
++constexpr double kMovedShare = 0.25;
++constexpr double kMoved = 1.12;
++/* A hand is never quite still. Only more than this is a camera on the move. */
++constexpr double kMoving = 1.3;
+ 
+ double ratio(double a, double b)
+ {
+@@ -96,8 +114,12 @@ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 	wanted_ = -1;
+ 	manual_ = false;
+ 	resume_ = 0;
++	retries_ = 0;
+ 	window_ = {};
+ 	good_ = -1;
++	reference_.clear();
++	readings_.clear();
++	map_ = {};
+ 	context.activeState.af.position = -1;
+ 	context.activeState.af.first = false;
+ 
+@@ -181,6 +203,7 @@ void Af::read(IPAContext &context, const SwIspStats *stats)
+ 	readings_.assign(cells, {});
+ 	coarse_.assign(cells, 0);
+ 	noise_.assign(cells, 0);
++	means_.assign(cells, 0);
+ 	if (fineShare_.size() != cells)
+ 		fineShare_.assign(cells, 0.5);
+ 
+@@ -195,6 +218,7 @@ void Af::read(IPAContext &context, const SwIspStats *stats)
+ 		const double scale = 1000 / samples / (mean * mean);
+ 		const double fine = scale * cell.fine;
+ 		mean_ += mean / cells;
++		means_[i] = mean;
+ 		coarse_[i] = scale * cell.coarse / 4.0;
+ 		/* What chance makes of the coarse ones, twice as much of the fine ones */
+ 		noise_[i] = scale * cell.diff / std::sqrt(samples) / 2;
+@@ -223,22 +247,102 @@ double Af::changed() const
+ 	return share;
+ }
+ 
++/*
++ * Whether much of the picture became brighter or darker by more than a ratio.
++ * That tells about the scene whatever the lens does. A change of all cells
++ * alike comes from the exposure.
++ */
++bool Af::differs(const std::vector<double> &then, double limit) const
++{
++	if (then.size() != means_.size())
++		return false;
++
++	double sumThen = 0, sumNow = 0;
++	for (unsigned int i = 0; i < means_.size(); i++) {
++		sumThen += then[i];
++		sumNow += means_[i];
++	}
++	const double exposure = sumNow / std::max(sumThen, 1e-9);
++
++	double share = 0;
++	for (unsigned int i = 0; i < means_.size(); i++) {
++		if (ratio(means_[i], then[i] * exposure) > limit)
++			share += map_.weights()[i];
++	}
++	return share > kMovedShare;
++}
++
++/* Whether the picture is as sharp as the scan promised for this position */
++bool Af::confirmed(int32_t position) const
++{
++	/* Nothing to compare with after a start with a known position */
++	if (map_.empty())
++		return true;
++	if (!focused_)
++		return false;
++
++	double share = 0;
++	for (unsigned int i = 0; i < readings_.size(); i++) {
++		const double expected = map_.expected(i, position);
++		if (ratio(readings_[i].sharpness, expected) > kWrong)
++			share += map_.weights()[i];
++	}
++	return share <= kWrongShare;
++}
++
++/* An empty map for the cells that are measured now */
++void Af::resetMap()
++{
++	const bool one = readings_.size() == 1;
++	map_.reset(one ? 1 : SwIspStats::kFocusColumns, one ? 1 : SwIspStats::kFocusRows,
++		   min_, max_, step_);
++}
++
+ void Af::startScan(IPAContext &context, uint32_t frame)
+ {
+ 	/* Fine detail has the sharper peak. Trust it as far as the noise allows. */
+ 	for (unsigned int i = 0; i < coarse_.size(); i++)
+ 		fineShare_[i] = std::clamp(coarse_[i] / std::max(noise_[i], 1e-9) / 100, 0.5, 4.0);
+ 
+-	const bool one = readings_.size() == 1;
+-	map_.reset(one ? 1 : SwIspStats::kFocusColumns, one ? 1 : SwIspStats::kFocusRows,
+-		   min_, max_, step_);
++	resetMap();
+ 
+ 	state_ = State::Search;
+ 	origin_ = context.activeState.af.position;
+ 	/* The longer way is more likely the right one. */
+ 	direction_ = origin_ - min_ > max_ - origin_ ? -1 : 1;
+ 	focused_ = false;
+-	move(context, frame, origin_ + direction_ * step_);
++	checking_ = false;
++	scanned_ = means_;
++	stride_ = std::max(step_ / 3, 1);
++	move(context, frame, origin_ + direction_ * stride_);
++}
++
++/* Only the small steps, around where the lens is */
++void Af::startCheck(IPAContext &context, uint32_t frame)
++{
++	const int32_t centre = context.activeState.af.position;
++	const int32_t small = std::max(step_ / 3, 1);
++
++	resetMap();
++	map_.add(centre, readings_);
++	checking_ = true;
++	scanned_ = means_;
++	fineFrom_ = std::max(centre - small, min_);
++	fineTo_ = std::min(centre + small, max_);
++	extended_ = 0;
++	targets_ = { centre + small };
++	state_ = State::Fine;
++	move(context, frame, centre - small);
++}
++
++/*
++ * The first steps are small. They show the better side before the picture blurs
++ * much, and are enough when things came only a little closer.
++ */
++int32_t Af::nextStep()
++{
++	stride_ = std::min(stride_ + std::max(step_ / 3, 1), step_);
++	return direction_ * stride_;
+ }
+ 
+ void Af::search(IPAContext &context, uint32_t frame)
+@@ -251,7 +355,7 @@ void Af::search(IPAContext &context, uint32_t frame)
+ 
+ 	if (map_.open(direction_) >= kOpen) {
+ 		if (position != end)
+-			move(context, frame, position + direction_ * step_);
++			move(context, frame, position + nextStep());
+ 		return;
+ 	}
+ 
+@@ -259,7 +363,7 @@ void Af::search(IPAContext &context, uint32_t frame)
+ 	const int32_t other = direction_ > 0 ? map_.first() : map_.last();
+ 	if (map_.open(-direction_) >= kOpen) {
+ 		direction_ = -direction_;
+-		move(context, frame, other + direction_ * step_);
++		move(context, frame, other + nextStep());
+ 		return;
+ 	}
+ 
+@@ -316,6 +420,16 @@ void Af::fine(IPAContext &context, uint32_t frame)
+ 		return;
+ 	}
+ 
++	/* Still rising after a check of the neighbourhood, or nothing to see there */
++	FocusMap::Result result;
++	const bool edge = (position <= fineFrom_ + small / 4 && fineFrom_ > min_) ||
++			  (position >= fineTo_ - small / 4 && fineTo_ < max_);
++	if (checking_ && (edge || !map_.choose(result)) && retries_ < kRetries) {
++		retries_++;
++		startScan(context, frame);
++		return;
++	}
++
+ 	finish(context, frame, position, true);
+ }
+ 
+@@ -475,6 +589,16 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 			break;
+ 		}
+ 
++		/*
++		 * The area may be another one than in the last scan, and there
++		 * was none if the camera started with a known position.
++		 */
++		if (map_.cells() != readings_.size()) {
++			resetMap();
++			reference_.clear();
++			count_ = 0;
++		}
++
+ 		const double now = sharpness(map_.weights());
+ 
+ 		/* Exposure takes a moment to return to what it was. */
+@@ -489,6 +613,26 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 		/* Take the reference once the lens has settled */
+ 		if (reference_.size() != readings_.size()) {
+ 			if (++count_ >= kSettleCount) {
++				if (!confirmed(context.activeState.af.position) &&
++				    retries_ < (focused_ ? kRetries : kEmptyRetries)) {
++					/* Another scan is of no use before the picture rests. */
++					if (differs(before_, kMoving) && count_ < kLongChangedCount)
++						break;
++					retries_++;
++					startScan(context, frame);
++					break;
++				}
++				/*
++				 * The scene moved since the scan, as it does in a
++				 * hand. The result may be right all the same: see
++				 * whether it gets worse a little to both sides.
++				 */
++				if (focused_ && !checking_ && differs(scanned_, kMoved)) {
++					startCheck(context, frame);
++					break;
++				}
++				checking_ = false;
++				retries_ = 0;
+ 				for (const auto &reading : readings_)
+ 					reference_.push_back(reading.sharpness);
+ 				referenceMean_ = mean_;
+@@ -504,7 +648,8 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 		else
+ 			count_ = 0;
+ 
+-		if (count_ >= kChangedCount && ratio(now, previous_) < kStill)
++		if ((count_ >= kChangedCount && ratio(now, previous_) < kStill && !differs(before_, kMoving)) ||
++		    count_ >= kLongChangedCount)
+ 			startScan(context, frame);
+ 		previous_ = now;
+ 		break;
+@@ -513,6 +658,8 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 	default:
+ 		break;
+ 	}
++
++	before_ = means_;
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Af, "Af")
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+index d7f7f37..c7e1dc9 100644
+--- a/src/ipa/softisp/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -57,6 +57,11 @@ private:
+ 	void read(IPAContext &context, const SwIspStats *stats);
+ 	double sharpness(const std::vector<double> &weights) const;
+ 	double changed() const;
++	bool confirmed(int32_t position) const;
++	bool differs(const std::vector<double> &then, double limit) const;
++	void startCheck(IPAContext &context, uint32_t frame);
++	int32_t nextStep();
++	void resetMap();
+ 	void move(IPAContext &context, uint32_t frame, int32_t position);
+ 	std::optional<int32_t> positionOf(uint32_t frame) const;
+ 	void search(IPAContext &context, uint32_t frame);
+@@ -92,6 +97,8 @@ private:
+ 	FocusMap map_;
+ 	int32_t origin_ = 0;
+ 	int32_t direction_ = 1;
++	/* Length of the last step, which grows during a scan */
++	int32_t stride_ = 1;
+ 	uint32_t lastMove_ = 0;
+ 	/* The small steps still to do, and the range they cover */
+ 	std::deque<int32_t> targets_;
+@@ -99,6 +106,9 @@ private:
+ 	int32_t fineTo_ = 0;
+ 	unsigned int extended_ = 0;
+ 
++	/* Scans in a row whose result did not match the picture afterwards */
++	unsigned int retries_ = 0;
++
+ 	/* The last one that was in focus, or -1 */
+ 	int32_t good_ = -1;
+ 
+@@ -107,6 +117,13 @@ private:
+ 	std::vector<double> coarse_;
+ 	std::vector<double> noise_;
+ 	double mean_ = 0;
++	/* Brightness of each cell */
++	std::vector<double> means_;
++	/* The same for the statistics before, while the lens rests */
++	std::vector<double> before_;
++	/* The same when the last scan started, and whether its result was checked */
++	std::vector<double> scanned_;
++	bool checking_ = false;
+ 	/* How much fine detail counts */
+ 	std::vector<double> fineShare_;
+ 	/* Sharpness when the lens came to rest */
+diff --git a/src/ipa/softisp/algorithms/focus_map.cpp b/src/ipa/softisp/algorithms/focus_map.cpp
+index 4df3a6d..d7f5bbc 100644
+--- a/src/ipa/softisp/algorithms/focus_map.cpp
++++ b/src/ipa/softisp/algorithms/focus_map.cpp
+@@ -254,6 +254,24 @@ int32_t FocusMap::refine(int32_t from, int32_t to) const
+ 	return std::clamp(sum.peak(), from, to);
+ }
+ 
++double FocusMap::expected(unsigned int cell, int32_t position) const
++{
++	const auto value = [&](const auto &it) {
++		return it->second.sum[cell].sharpness / it->second.count;
++	};
++
++	const auto above = samples_.lower_bound(position);
++	if (above == samples_.end())
++		return value(std::prev(above));
++	if (above == samples_.begin() || above->first == position)
++		return value(above);
++
++	const auto below = std::prev(above);
++	const double part = static_cast<double>(position - below->first) /
++			    (above->first - below->first);
++	return value(below) * (1 - part) + value(above) * part;
++}
++
+ /*
+  * The farthest and the closest things that matter, unless they are sharp in a
+  * picture from POSITION. Within DEPTH of each other, positions look the same.
+diff --git a/src/ipa/softisp/algorithms/focus_map.h b/src/ipa/softisp/algorithms/focus_map.h
+index 1b6d826..b1af021 100644
+--- a/src/ipa/softisp/algorithms/focus_map.h
++++ b/src/ipa/softisp/algorithms/focus_map.h
+@@ -38,6 +38,8 @@ public:
+ 	bool choose(Result &result) const;
+ 	/* Where the things within a range are sharpest together */
+ 	int32_t refine(int32_t from, int32_t to) const;
++	/* What a cell measured at a position, or between the ones next to it */
++	double expected(unsigned int cell, int32_t position) const;
+ 	/* More positions for a picture that is sharp all over, if POSITION is not enough */
+ 	std::vector<int32_t> others(int32_t position, int32_t depth) const;
+ 

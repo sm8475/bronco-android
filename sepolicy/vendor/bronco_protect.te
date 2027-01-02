@@ -1,0 +1,24 @@
+# Sets this phone's calibration and identity partitions read-only at start.
+bronco_script(bronco_protect)
+allow bronco_protect self:capability sys_admin;
+allow bronco_protect block_device:dir r_dir_perms;
+allow bronco_protect block_device:lnk_file r_file_perms;
+allow bronco_protect { persist_ro_block_device fsg_block_device identity_block_device }:blk_file r_file_perms;
+allowxperm bronco_protect { persist_ro_block_device fsg_block_device identity_block_device }:blk_file ioctl { BLKROSET BLKROGET };
+# Nobody else may make them writable again.
+neverallow { domain -bronco_protect -su } { persist_ro_block_device fsg_block_device identity_block_device }:blk_file { write append };
+# AOSP lists this ioctl for init and update_engine on every device; neither may open these to write.
+neverallowxperm { domain -bronco_protect -init -update_engine_common -su } { persist_ro_block_device fsg_block_device identity_block_device }:blk_file ioctl BLKROSET;
+# Only the modem's storage server writes the modem's settings.
+neverallow { domain -rmtfs -su } modem_block_device:blk_file { write append };
+# A whole disk contains all of them. The boot control service needs it to switch slots.
+neverallow { domain -hal_bootctl_default -su } ufs_disk_device:blk_file { write append };
+
+recovery_only(`
+  # The shell and toybox in the ramdisk are labelled rootfs.
+  domain_trans(init, rootfs, bronco_protect)
+  allow bronco_protect rootfs:file rx_file_perms;
+  allow recovery block_device:lnk_file r_file_perms;
+  allow recovery gpu_device:dir r_dir_perms;
+  allow recovery gpu_device:chr_file rw_file_perms;
+')

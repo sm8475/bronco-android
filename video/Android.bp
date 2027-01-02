@@ -1,0 +1,8 @@
+sh_binary {
+    name: "video-modules",
+    vendor: true,
+    src: "video-modules.sh",
+    filename: "video-modules",
+    init_rc: ["video-bronco.rc"],
+    required: ["android.hardware.media.c2-service-v4l2"],
+}

@@ -1,0 +1,5 @@
+# Says which codecs the video decoder has.
+bronco_script(video_modules)
+r_dir_file(video_modules, sysfs_video)
+set_prop(video_modules, vendor_video_codec_prop)
+set_prop(video_modules, vendor_bronco_prop)

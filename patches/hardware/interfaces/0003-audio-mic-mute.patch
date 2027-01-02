@@ -1,0 +1,101 @@
+audio: enforce microphone mute on the input FMQ
+
+Module stored the requested mute state without ever applying it to PCM.
+Share it across the module's streams, including ones opened while muted.
+Keep reading the hardware at its normal pace and clear only captured frames
+before handing them to the client. This path does not cover mmap or modem audio.
+
+--- a/audio/aidl/default/include/core-impl/Module.h
++++ b/audio/aidl/default/include/core-impl/Module.h
+@@ -16,6 +16,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <functional>
+ #include <iostream>
+ #include <map>
+@@ -172,7 +173,7 @@
+     ConnectedDevicePorts mConnectedDevicePorts;
+     Streams mStreams;
+     Patches mPatches;
+-    bool mMicMute = false;
++    const std::shared_ptr<std::atomic_bool> mMicMute = std::make_shared<std::atomic_bool>(false);
+     bool mMasterMute = false;
+     float mMasterVolume = 1.0f;
+     ChildInterface<sounddose::SoundDose> mSoundDose;
+@@ -255,7 +256,7 @@
+     getDevicesFromDevicePortConfigIds(const std::set<int32_t>& devicePortConfigIds);
+     bool getMasterMute() const { return mMasterMute; }
+     bool getMasterVolume() const { return mMasterVolume; }
+-    bool getMicMute() const { return mMicMute; }
++    bool getMicMute() const { return mMicMute->load(); }
+     const ModuleDebug& getModuleDebug() const { return mDebug; }
+     const Patches& getPatches() const { return mPatches; }
+     std::set<int32_t> getRoutableAudioPortIds(int32_t portId,
+--- a/audio/aidl/default/Module.cpp
++++ b/audio/aidl/default/Module.cpp
+@@ -246,6 +246,7 @@
+                 asyncCallback, outEventCallback, mSoundDose.getInstance(), params);
+     }
+     if (temp.isValid()) {
++        temp.setMicMuteState(mMicMute);
+         *out_context = std::move(temp);
+     } else {
+         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+@@ -1557,14 +1558,14 @@
+ }
+ 
+ ndk::ScopedAStatus Module::getMicMute(bool* _aidl_return) {
+-    *_aidl_return = mMicMute;
++    *_aidl_return = mMicMute->load();
+     LOG(DEBUG) << __func__ << ": " << mType << ": returning " << *_aidl_return;
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+ ndk::ScopedAStatus Module::setMicMute(bool in_mute) {
+     LOG(DEBUG) << __func__ << ": " << mType << ": " << in_mute;
+-    mMicMute = in_mute;
++    mMicMute->store(in_mute);
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+--- a/audio/aidl/default/include/core-impl/Stream.h
++++ b/audio/aidl/default/include/core-impl/Stream.h
+@@ -142,6 +142,8 @@
+     ::aidl::android::media::audio::common::AudioIoFlags getFlags() const { return mFlags; }
+     bool getForceTransientBurst() const { return mDebugParameters.forceTransientBurst; }
+     bool getForceSynchronousDrain() const { return mDebugParameters.forceSynchronousDrain; }
++    void setMicMuteState(const std::shared_ptr<std::atomic_bool>& state) { mMicMute = state; }
++    bool isMicMuted() const { return mMicMute && mMicMute->load(); }
+     size_t getFrameSize() const;
+     int getInternalCommandCookie() const { return mInternalCommandCookie; }
+     int32_t getMixPortHandle() const { return mMixPortHandle; }
+@@ -172,6 +174,7 @@
+     int64_t getFrameCount() const { return mFrameCount; }
+ 
+   private:
++    std::shared_ptr<const std::atomic_bool> mMicMute;
+     // Fields are non const to allow move assignment.
+     std::unique_ptr<CommandMQ> mCommandMQ;
+     int mInternalCommandCookie;  // The value used to confirm that the command was posted internally
+--- a/audio/aidl/default/Stream.cpp
++++ b/audio/aidl/default/Stream.cpp
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include <pthread.h>
++#include <cstring>
+ #include <thread>
+ 
+ #define ATRACE_TAG ATRACE_TAG_AUDIO
+@@ -407,6 +408,9 @@
+         actualFrameCount = byteCount / frameSize;
+     }
+     const size_t actualByteCount = actualFrameCount * frameSize;
++    if (actualByteCount > 0 && mContext->isMicMuted()) {
++        std::memset(mDataBuffer.get(), 0, actualByteCount);
++    }
+     if (bool success = actualByteCount > 0 ? dataMQ->write(&mDataBuffer[0], actualByteCount) : true;
+         success) {
+         LOG(VERBOSE) << __func__ << ": writing of " << actualByteCount << " bytes into data MQ"

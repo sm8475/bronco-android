@@ -1,0 +1,210 @@
+Subject: [PATCH] softisp: af: focus on what zoom shows
+
+Without a region to focus on, the middle of the whole picture was used, however
+little of it was visible.
+
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 16c040b..3ec4668 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -56,7 +56,7 @@ public:
+ 
+ 	int configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount = 1);
+ 	void setWindow(const Rectangle &window);
+-	void setFocusWindow(const Rectangle &window);
++	void setFocusWindow(const Rectangle &window, const Rectangle &visible);
+ 	void startFrame(uint32_t frame);
+ 	void finishFrame(uint32_t frame, uint32_t bufferId);
+ 	void processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input);
+@@ -139,6 +139,7 @@ private:
+ 	unsigned int focusColumns_ = 1;
+ 	unsigned int focusRows_ = 1;
+ 	std::atomic<uint64_t> focusRequest_ = 0;
++	std::atomic<uint64_t> visibleRequest_ = 0;
+ 
+ 	Size patternSize_;
+ 
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index fd62f29..272522f 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -1418,7 +1418,13 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ 			window = window.boundedTo(area).translatedBy(-area.topLeft());
+ 			window.scaleBy(source, area.size());
+ 		}
+-		controls.set(controls::AfWindows, std::span<const Rectangle, 1>{ &window, 1 });
++		/* Without a region, focus on the middle of what zoom leaves. */
++		Rectangle visible;
++		if (!capabilities_.sourceSize().isNull())
++			visible = sourceCrop(settings, capabilities_.sourceSize(), source,
++					     source, centre_).source;
++		const std::array<Rectangle, 2> windows{ window, visible };
++		controls.set(controls::AfWindows, std::span<const Rectangle>{ windows });
+ 	}
+ 
+ 	/* With a shared source the post-processors do the cropping. */
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index 78c10bc..8edd3e6 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -165,6 +165,7 @@ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 	sharpness_ = 0;
+ 	blind_ = false;
+ 	window_ = {};
++	visible_ = {};
+ 	good_ = -1;
+ 	reference_.clear();
+ 	readings_.clear();
+@@ -755,6 +756,12 @@ void Af::queueRequest([[maybe_unused]] IPAContext &context,
+ 		window_ = (*windows)[0];
+ 		changed = true;
+ 	}
++	/* The second one is what zoom leaves of the picture. */
++	const Rectangle visible = windows && windows->size() > 1 ? (*windows)[1] : visible_;
++	if (visible != visible_) {
++		visible_ = visible;
++		changed |= window_.isNull();
++	}
+ 
+ 	const auto &mode = controls.get(controls::AfMode);
+ 	if (mode && *mode != mode_) {
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+index 8d66ce4..e0a0a73 100644
+--- a/src/ipa/softisp/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -100,6 +100,7 @@ private:
+ 	bool manual_ = false;
+ 	unsigned int resume_ = 0;
+ 	Rectangle window_;
++	Rectangle visible_;
+ 
+ 	int32_t min_ = 0;
+ 	int32_t max_ = 0;
+diff --git a/src/libcamera/software_isp/debayer.h b/src/libcamera/software_isp/debayer.h
+index 5f4c7dc..7c5525d 100644
+--- a/src/libcamera/software_isp/debayer.h
++++ b/src/libcamera/software_isp/debayer.h
+@@ -61,7 +61,7 @@ public:
+ 	virtual SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) = 0;
+ 
+ 	virtual const SharedFD &getStatsFD() = 0;
+-	virtual void setFocusWindow(const Rectangle &window) = 0;
++	virtual void setFocusWindow(const Rectangle &window, const Rectangle &visible) = 0;
+ 
+ 	unsigned int frameSize() { return outputConfig_.frameSize; }
+ 
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index a654164..c207a63 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -49,7 +49,10 @@ public:
+ 	void stop() override;
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) override;
+ 	const SharedFD &getStatsFD() override { return stats_->getStatsFD(); }
+-	void setFocusWindow(const Rectangle &window) override { stats_->setFocusWindow(window); }
++	void setFocusWindow(const Rectangle &window, const Rectangle &visible) override
++	{
++		stats_->setFocusWindow(window, visible);
++	}
+ 
+ private:
+ 	friend class DebayerCpuThread;
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 2b000d7..6aa7800 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -63,7 +63,10 @@ public:
+ 	void stop() override;
+ 
+ 	const SharedFD &getStatsFD() override { return stats_->getStatsFD(); }
+-	void setFocusWindow(const Rectangle &window) override { stats_->setFocusWindow(window); }
++	void setFocusWindow(const Rectangle &window, const Rectangle &visible) override
++	{
++		stats_->setFocusWindow(window, visible);
++	}
+ 
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) override;
+ 
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index 404d3a9..939cad2 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -371,7 +371,8 @@ void SoftwareIsp::queueRequest(const uint32_t frame, const ControlList &controls
+ {
+ 	const auto &windows = controls.get(controls::AfWindows);
+ 	if (windows && !windows->empty())
+-		debayer_->setFocusWindow((*windows)[0]);
++		debayer_->setFocusWindow((*windows)[0],
++					 windows->size() > 1 ? (*windows)[1] : Rectangle{});
+ 
+ 	ipa_->queueRequest(frame, controls);
+ }
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 1d50cf3..b78109b 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -424,22 +424,26 @@ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
+ /* The part of the frame to measure sharpness in, as asked for */
+ void SwStatsCpu::placeFocusWindow()
+ {
+-	const uint64_t request = focusRequest_;
++	auto unpack = [](uint64_t request) {
++		return Rectangle(request & 0xffff, request >> 16 & 0xffff,
++				 request >> 32 & 0xffff, request >> 48);
++	};
++	const Rectangle request = unpack(focusRequest_);
+ 	const Size size = window_.size();
+ 	/* A smaller area has too little detail to measure */
+ 	const Size least{ size.width / 8, size.height / 8 };
+-	Size focus{ static_cast<unsigned int>(request >> 32 & 0xffff),
+-		    static_cast<unsigned int>(request >> 48) };
+-	Point centre;
++	Size focus = request.size();
++	Point centre = request.center();
+ 	if (focus.isNull()) {
+ 		/* Several cells, as things may be at different distances */
+-		focus = { size.width * 3 / 5, size.height * 3 / 5 };
+-		centre = Rectangle(size).center();
++		Rectangle visible = unpack(visibleRequest_);
++		if (visible.isNull())
++			visible = Rectangle(size);
++		focus = { visible.width * 3 / 5, visible.height * 3 / 5 };
++		centre = visible.center();
+ 		focusColumns_ = SwIspStats::kFocusColumns;
+ 		focusRows_ = SwIspStats::kFocusRows;
+ 	} else {
+-		centre.x = (request & 0xffff) + focus.width / 2;
+-		centre.y = (request >> 16 & 0xffff) + focus.height / 2;
+ 		focusColumns_ = focusRows_ = 1;
+ 	}
+ 	focus = focus.expandedTo(least).boundedTo(size);
+@@ -683,18 +687,23 @@ void SwStatsCpu::setWindow(const Rectangle &window)
+ /**
+  * \brief Select the part of the picture for which sharpness is measured
+  * \param[in] window The area inside the statistics window, or an empty one for
+- * the middle of the picture
++ * the middle of what is visible
++ * \param[in] visible The part of the picture that is shown, empty for all of it
+  *
+  * This may be called from any thread. It takes effect with the next frame.
+  */
+-void SwStatsCpu::setFocusWindow(const Rectangle &window)
++void SwStatsCpu::setFocusWindow(const Rectangle &window, const Rectangle &visible)
+ {
+-	auto pack = [](int64_t value) {
+-		return static_cast<uint64_t>(std::clamp<int64_t>(value, 0, 65535));
++	auto pack = [](const Rectangle &area) {
++		auto part = [](int64_t value) {
++			return static_cast<uint64_t>(std::clamp<int64_t>(value, 0, 65535));
++		};
++		return part(area.x) | part(area.y) << 16 |
++		       part(area.width) << 32 | part(area.height) << 48;
+ 	};
+ 
+-	focusRequest_ = pack(window.x) | pack(window.y) << 16 |
+-			pack(window.width) << 32 | pack(window.height) << 48;
++	focusRequest_ = pack(window);
++	visibleRequest_ = pack(visible);
+ }
+ 
+ /* Sum up the colours of two lines for each zone, with all 10 bits. */

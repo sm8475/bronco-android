@@ -1,0 +1,3 @@
+# The loader makes the serial consoles before the policy is loaded.
+allow ueventd tmpfs:chr_file relabelfrom;
+allow ueventd serial_device:chr_file relabelto;

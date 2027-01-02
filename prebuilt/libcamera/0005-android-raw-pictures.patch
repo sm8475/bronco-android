@@ -1,0 +1,845 @@
+Subject: [PATCH] android: raw pictures for apps
+
+Offer RAW16 next to the processed picture. The colour matrices come from the tuning
+file of the sensor, the noise profile was measured on the phone.
+---
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index 46bacf2..b9adf42 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -526,6 +526,96 @@ float CameraCapabilities::aperture() const
+ 	return moduleInfo(camera_.get()).aperture;
+ }
+ 
++void CameraCapabilities::addRawMetadata()
++{
++	const auto rational = [](const std::array<double, 9> &values) {
++		constexpr int32_t kUnit = 1 << 16;
++		std::vector<camera_metadata_rational_t> result;
++		for (double value : values)
++			result.push_back({ static_cast<int32_t>(std::lround(value * kUnit)), kUnit });
++		return result;
++	};
++	const auto add = [&](uint32_t tag, const auto &value) {
++		staticMetadata_->addEntry(tag, value);
++		availableCharacteristicsKeys_.insert(tag);
++	};
++	const std::array<double, 9> identity{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
++	const int32_t blackLevels[] = { rawColour_->blackLevel, rawColour_->blackLevel,
++					rawColour_->blackLevel, rawColour_->blackLevel };
++
++	add(ANDROID_SENSOR_INFO_WHITE_LEVEL, int32_t(1023));
++	add(ANDROID_SENSOR_BLACK_LEVEL_PATTERN, blackLevels);
++	add(ANDROID_SENSOR_REFERENCE_ILLUMINANT1,
++	    uint8_t(ANDROID_SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A));
++	add(ANDROID_SENSOR_REFERENCE_ILLUMINANT2,
++	    uint8_t(ANDROID_SENSOR_REFERENCE_ILLUMINANT1_D65));
++	/* The neutral colour of each picture includes how modules differ. */
++	add(ANDROID_SENSOR_CALIBRATION_TRANSFORM1, rational(identity));
++	add(ANDROID_SENSOR_CALIBRATION_TRANSFORM2, rational(identity));
++	add(ANDROID_SENSOR_COLOR_TRANSFORM1, rational(rawColour_->a.colour));
++	add(ANDROID_SENSOR_COLOR_TRANSFORM2, rational(rawColour_->d65.colour));
++	add(ANDROID_SENSOR_FORWARD_MATRIX1, rational(rawColour_->a.forward));
++	add(ANDROID_SENSOR_FORWARD_MATRIX2, rational(rawColour_->d65.forward));
++
++	const int32_t whole[] = { 0, 0, static_cast<int32_t>(sourceSize_.width),
++				  static_cast<int32_t>(sourceSize_.height) };
++	add(ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE, whole);
++	/* The source picture is not brightened after the sensor */
++	const int32_t boost[] = { 100, 100 };
++	add(ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE, boost);
++	availableResultKeys_.insert(ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST);
++	availableResultKeys_.insert(ANDROID_SENSOR_NEUTRAL_COLOR_POINT);
++	if (rawNoise_)
++		availableResultKeys_.insert(ANDROID_SENSOR_NOISE_PROFILE);
++}
++
++/*
++ * Offer the picture of the sensor next to the source picture. Apps get the part
++ * of it that the source shows, so that positions are the same in both.
++ */
++void CameraCapabilities::initializeRawStream(int64_t minDuration)
++{
++	std::unique_ptr<CameraConfiguration> config =
++		camera_->generateConfiguration({ StreamRole::Raw });
++	if (!config)
++		return;
++
++	const StreamFormats &available = config->at(0).formats();
++	for (const PixelFormat &format : available.pixelformats()) {
++		const PixelFormatInfo &info = PixelFormatInfo::info(format);
++		if (info.colourEncoding != PixelFormatInfo::ColourEncodingRAW ||
++		    info.bitsPerPixel != 10 || !info.packed)
++			continue;
++
++		for (const Size &size : available.sizes(format)) {
++			if (size.width < sourceSize_.width || size.height < sourceSize_.height)
++				continue;
++			if (rawSize_.isNull() || size < rawSize_) {
++				rawSize_ = size;
++				rawFormat_ = format;
++			}
++		}
++	}
++	if (rawSize_.isNull())
++		return;
++
++	const std::string model{
++		camera_->properties().get(properties::Model).value_or("") };
++	rawColour_ = readRawColour(model);
++	rawNoise_ = RawNoiseModel::create(model);
++	if (!rawColour_) {
++		LOG(HAL, Info) << "No raw pictures, their colours are not known";
++		rawSize_ = {};
++		return;
++	}
++
++	rawStreamAvailable_ = true;
++	formatsMap_[HAL_PIXEL_FORMAT_RAW16] = formats::R16;
++	streamConfigurations_.push_back({ sourceSize_, HAL_PIXEL_FORMAT_RAW16,
++					  minDuration, maxFrameDuration_ });
++	LOG(HAL, Info) << "Raw pictures: " << rawSize_ << "-" << rawFormat_;
++}
++
+ /*
+  * Set up the stream configurations of a camera that produces RGB only. All
+  * Android streams are cropped, scaled and converted from one source picture
+@@ -631,6 +721,8 @@ int CameraCapabilities::initializeSourceStream(CameraConfiguration *config)
+ 		}
+ 	}
+ 
++	initializeRawStream(minDuration);
++
+ 	Size maxJpegSize = sourceSize_;
+ 	if (!fullSize_.isNull()) {
+ 		fullPhotoSize_ = fullSize_.boundedToAspectRatio(sourceSize_).alignedDownTo(8, 4);
+@@ -1616,7 +1708,8 @@ int CameraCapabilities::initializeStaticMetadata()
+ 
+ 	std::vector<int64_t> availableStallDurations;
+ 	for (const auto &entry : streamConfigurations_) {
+-		if (entry.androidFormat != HAL_PIXEL_FORMAT_BLOB)
++		if (entry.androidFormat != HAL_PIXEL_FORMAT_BLOB &&
++		    entry.androidFormat != HAL_PIXEL_FORMAT_RAW16)
+ 			continue;
+ 
+ 		availableStallDurations.push_back(entry.androidFormat);
+@@ -1656,6 +1749,9 @@ int CameraCapabilities::initializeStaticMetadata()
+ 	staticMetadata_->addEntry(ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS,
+ 				  numOutStreams);
+ 
++	if (rawStreamAvailable_ && rawColour_)
++		addRawMetadata();
++
+ 	/* Check capabilities */
+ 	capabilities_ = computeCapabilities();
+ 	/* This *must* be uint8_t. */
+diff --git a/src/android/camera_capabilities.h b/src/android/camera_capabilities.h
+index 592c49e..0d8f59b 100644
+--- a/src/android/camera_capabilities.h
++++ b/src/android/camera_capabilities.h
+@@ -9,6 +9,7 @@
+ 
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <set>
+ #include <vector>
+ 
+@@ -19,6 +20,8 @@
+ #include <libcamera/geometry.h>
+ 
+ #include "camera_metadata.h"
++#include "raw/colour.h"
++#include "raw/noise.h"
+ 
+ /* The largest stream at 60 fps. The live view of a video may be 4:3. */
+ inline constexpr libcamera::Size kMaxFastStream{ 1920, 1200 };
+@@ -44,7 +47,12 @@ public:
+ 	const libcamera::Size &fastSize() const { return fastSize_; }
+ 	/* Picture of the whole sensor for photos, if it has more than the source */
+ 	const libcamera::Size &fullSize() const { return fullSize_; }
++	/* Null if it was not measured for this sensor */
++	const std::optional<RawNoiseModel> &rawNoise() const { return rawNoise_; }
+ 	const libcamera::Size &fullPhotoSize() const { return fullPhotoSize_; }
++	/* Picture of the sensor that has at least the size of the source, or null */
++	const libcamera::Size &rawSize() const { return rawSize_; }
++	const libcamera::PixelFormat &rawFormat() const { return rawFormat_; }
+ 	bool hasAutoFocus() const;
+ 	bool hasFlash() const;
+ 	float focalLength() const;
+@@ -82,6 +90,8 @@ private:
+ 	initializeRawResolutions(const libcamera::PixelFormat &pixelFormat);
+ 	int initializeStreamConfigurations();
+ 	int initializeSourceStream(libcamera::CameraConfiguration *config);
++	void initializeRawStream(int64_t minDuration);
++	void addRawMetadata();
+ 
+ 	int initializeStaticMetadata();
+ 
+@@ -95,6 +105,10 @@ private:
+ 	libcamera::Size fullSize_;
+ 	/* The part of it that has the shape of the source */
+ 	libcamera::Size fullPhotoSize_;
++	libcamera::Size rawSize_;
++	libcamera::PixelFormat rawFormat_;
++	std::optional<RawColour> rawColour_;
++	std::optional<RawNoiseModel> rawNoise_;
+ 	int64_t maxFrameDuration_;
+ 	camera_metadata_enum_android_info_supported_hardware_level hwLevel_;
+ 	std::set<camera_metadata_enum_android_request_available_capabilities> capabilities_;
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index 3d9eca9..8450e2c 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -468,6 +468,7 @@ void CameraDevice::close()
+ 	flash_.off();
+ 	stop();
+ 	sourcePool_.reset();
++	rawPool_.reset();
+ 
+ 	camera_->release();
+ }
+@@ -508,9 +509,8 @@ void CameraDevice::waitProcessing(bool photos)
+ 	LOG(HAL, Error) << "Requests are still in progress";
+ }
+ 
+-std::shared_ptr<FrameBuffer> CameraDevice::sourceBuffer()
++std::shared_ptr<FrameBuffer> CameraDevice::poolBuffer(std::shared_ptr<SourcePool> pool)
+ {
+-	std::shared_ptr<SourcePool> pool = sourcePool_;
+ 	MutexLocker locker(pool->mutex);
+ 
+ 	if (pool->idle.empty()) {
+@@ -539,6 +539,7 @@ int CameraDevice::addSourceStreams(camera3_stream_configuration_t *stream_list,
+ {
+ 	const Size &size = capabilities_.sourceSize();
+ 	unsigned int jpegStreams = 0;
++	unsigned int rawStreams = 0;
+ 
+ 	StreamConfiguration source;
+ 	source.pixelFormat = formats::XBGR8888;
+@@ -546,6 +547,20 @@ int CameraDevice::addSourceStreams(camera3_stream_configuration_t *stream_list,
+ 	source.bufferCount = 5;
+ 	config->addConfiguration(source);
+ 
++	for (unsigned int i = 0; i < stream_list->num_streams; ++i)
++		rawStreams += stream_list->streams[i]->format == HAL_PIXEL_FORMAT_RAW16;
++	if (rawStreams > 1 || (rawStreams && capabilities_.rawSize().isNull())) {
++		LOG(HAL, Error) << "Raw streams are not supported like this";
++		return -EINVAL;
++	}
++	if (rawStreams) {
++		StreamConfiguration raw;
++		raw.pixelFormat = capabilities_.rawFormat();
++		raw.size = capabilities_.rawSize();
++		raw.bufferCount = source.bufferCount;
++		config->addConfiguration(raw);
++	}
++
+ 	for (unsigned int i = 0; i < stream_list->num_streams; ++i) {
+ 		camera3_stream_t *stream = stream_list->streams[i];
+ 
+@@ -559,6 +574,8 @@ int CameraDevice::addSourceStreams(camera3_stream_configuration_t *stream_list,
+ 		    ((stream->width > size.width || stream->height > size.height) &&
+ 		     (stream->format != HAL_PIXEL_FORMAT_BLOB ||
+ 		      Size(stream->width, stream->height) != capabilities_.fullPhotoSize())) ||
++		    (stream->format == HAL_PIXEL_FORMAT_RAW16 &&
++		     Size(stream->width, stream->height) != size) ||
+ 		    (stream->format == HAL_PIXEL_FORMAT_BLOB && jpegStreams++)) {
+ 			LOG(HAL, Error) << "Stream is not supported";
+ 			return -EINVAL;
+@@ -568,22 +585,34 @@ int CameraDevice::addSourceStreams(camera3_stream_configuration_t *stream_list,
+ 				 GRALLOC_USAGE_SW_READ_OFTEN |
+ 				 GRALLOC_USAGE_SW_WRITE_OFTEN;
+ 		streams_.emplace_back(this, config, CameraStream::Type::Internal,
+-				      stream, nullptr, 0);
++				      stream, nullptr,
++				      stream->format == HAL_PIXEL_FORMAT_RAW16 ? 1 : 0);
+ 		stream->priv = static_cast<void *>(&streams_.back());
+ 	}
+ 
+ 	if (config->validate() == CameraConfiguration::Invalid ||
+ 	    config->at(0).size != size ||
+-	    config->at(0).pixelFormat != formats::XBGR8888) {
++	    config->at(0).pixelFormat != formats::XBGR8888 ||
++	    (rawStreams && (config->at(1).size != capabilities_.rawSize() ||
++			    config->at(1).pixelFormat != capabilities_.rawFormat()))) {
+ 		LOG(HAL, Error) << "Source stream is not supported";
+ 		return -EINVAL;
+ 	}
+ 
+ 	updateSourcePool(config->at(0));
++	rawPool_ = rawStreams ? makePool(config->at(1)) : nullptr;
+ 
+ 	return 0;
+ }
+ 
++std::shared_ptr<CameraDevice::SourcePool>
++CameraDevice::makePool(const StreamConfiguration &cfg)
++{
++	/* The allocator counts pixels of four bytes. */
++	return std::make_shared<SourcePool>(
++		this, Size(cfg.stride / 4, (cfg.frameSize + cfg.stride - 1) / cfg.stride));
++}
++
+ void CameraDevice::updateSourcePool(const StreamConfiguration &cfg)
+ {
+ 	recentSources_.clear();
+@@ -591,12 +620,16 @@ void CameraDevice::updateSourcePool(const StreamConfiguration &cfg)
+ 	const Size bufferSize(cfg.stride / 4,
+ 			      (cfg.frameSize + cfg.stride - 1) / cfg.stride);
+ 	if (!sourcePool_ || sourcePool_->bufferSize != bufferSize)
+-		sourcePool_ = std::make_shared<SourcePool>(this, bufferSize);
++		sourcePool_ = makePool(cfg);
+ }
+ 
+ /* Whether a request has a photo that needs all pixels of the sensor */
+ bool CameraDevice::wantsFullSource(const Camera3RequestDescriptor &descriptor)
+ {
++	/* Raw pictures have one size. */
++	if (rawPool_)
++		return false;
++
+ 	/* Exposure has settled on the light already. Do not lose that. */
+ 	if (capabilities_.fullPhotoSize().isNull() || flash_.busy())
+ 		return false;
+@@ -628,7 +661,7 @@ int CameraDevice::selectSource(const Camera3RequestDescriptor &descriptor)
+ 	const Size &fastSize = capabilities_.fastSize();
+ 	const bool full = wantsFullSource(descriptor);
+ 	camera_metadata_ro_entry_t entry;
+-	bool fast = !fastSize.isNull() && lastSettings_.isValid() &&
++	bool fast = !fastSize.isNull() && !rawPool_ && lastSettings_.isValid() &&
+ 		    lastSettings_.getEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry) &&
+ 		    entry.data.i32[1] > 30;
+ 	for (const CameraStream &stream : streams_) {
+@@ -685,7 +718,7 @@ int CameraDevice::addSource(Camera3RequestDescriptor *descriptor)
+ {
+ 	const StreamConfiguration &cfg = config_->at(0);
+ 
+-	descriptor->sourceBuffer_ = sourceBuffer();
++	descriptor->sourceBuffer_ = poolBuffer(sourcePool_);
+ 	if (!descriptor->sourceBuffer_) {
+ 		LOG(HAL, Error) << "Failed to allocate a source buffer";
+ 		return -ENOMEM;
+@@ -693,7 +726,19 @@ int CameraDevice::addSource(Camera3RequestDescriptor *descriptor)
+ 	descriptor->sourceSize_ = cfg.size;
+ 	descriptor->sourceStride_ = cfg.stride;
+ 
+-	return descriptor->request_->addBuffer(cfg.stream(), descriptor->sourceBuffer_.get());
++	int ret = descriptor->request_->addBuffer(cfg.stream(), descriptor->sourceBuffer_.get());
++	if (ret || !rawPool_)
++		return ret;
++
++	/* The software ISP reads from it, so each request needs one. */
++	descriptor->rawBuffer_ = poolBuffer(rawPool_);
++	if (!descriptor->rawBuffer_) {
++		LOG(HAL, Error) << "Failed to allocate a raw buffer";
++		return -ENOMEM;
++	}
++
++	return descriptor->request_->addBuffer(config_->at(1).stream(),
++					       descriptor->rawBuffer_.get());
+ }
+ 
+ /*
+@@ -2228,6 +2273,32 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
+ 		resultMetadata->addEntry(ANDROID_SENSOR_SENSITIVITY,
+ 					 std::clamp<int32_t>(std::lround(*gain * 100), 32, 2400));
+ 
++	if (rawPool_)
++		resultMetadata->addEntry(ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST,
++					 int32_t(100));
++
++	/* What a white area looks like in the raw picture */
++	const auto &colourGains = metadata.get(controls::ColourGains);
++	if (rawPool_ && colourGains && (*colourGains)[0] > 0 && (*colourGains)[1] > 0) {
++		constexpr int32_t kUnit = 1 << 16;
++		const std::vector<camera_metadata_rational_t> neutral{
++			{ static_cast<int32_t>(std::lround(kUnit / (*colourGains)[0])), kUnit },
++			{ kUnit, kUnit },
++			{ static_cast<int32_t>(std::lround(kUnit / (*colourGains)[1])), kUnit },
++		};
++		resultMetadata->addEntry(ANDROID_SENSOR_NEUTRAL_COLOR_POINT, neutral);
++	}
++
++	if (rawPool_ && gain && capabilities_.rawNoise()) {
++		const RawNoise noise = capabilities_.rawNoise()->at(*gain);
++		/* The same for the four colours of the pattern */
++		const std::vector<double> profile{
++			noise.scale, noise.offset, noise.scale, noise.offset,
++			noise.scale, noise.offset, noise.scale, noise.offset,
++		};
++		resultMetadata->addEntry(ANDROID_SENSOR_NOISE_PROFILE, profile);
++	}
++
+ 	const auto &frameDuration = metadata.get(controls::FrameDuration);
+ 	if (frameDuration)
+ 		resultMetadata->addEntry(ANDROID_SENSOR_FRAME_DURATION,
+diff --git a/src/android/camera_device.h b/src/android/camera_device.h
+index cc6b4ff..b5a80ee 100644
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -90,7 +90,9 @@ private:
+ 	void waitProcessing(bool photos = true);
+ 	int addSourceStreams(camera3_stream_configuration_t *stream_list,
+ 			     libcamera::CameraConfiguration *config);
+-	std::shared_ptr<libcamera::FrameBuffer> sourceBuffer();
++	struct SourcePool;
++	std::shared_ptr<SourcePool> makePool(const libcamera::StreamConfiguration &cfg);
++	std::shared_ptr<libcamera::FrameBuffer> poolBuffer(std::shared_ptr<SourcePool> pool);
+ 
+ 	std::unique_ptr<HALFrameBuffer>
+ 	createFrameBuffer(const buffer_handle_t camera3buffer,
+@@ -133,8 +135,9 @@ private:
+ 	std::map<unsigned int, std::unique_ptr<CameraMetadata>> requestTemplates_;
+ 	const camera3_callback_ops_t *callbacks_;
+ 
+-	struct SourcePool;
+ 	std::shared_ptr<SourcePool> sourcePool_;
++	/* Only while the app has a raw stream */
++	std::shared_ptr<SourcePool> rawPool_;
+ 
+ 	std::vector<CameraStream> streams_;
+ 
+diff --git a/src/android/camera_request.h b/src/android/camera_request.h
+index 001f94f..ec5c173 100644
+--- a/src/android/camera_request.h
++++ b/src/android/camera_request.h
+@@ -75,6 +75,8 @@ public:
+ 	CameraMetadata settings_;
+ 	/* Shared source picture. Goes back to its pool after the request. */
+ 	std::shared_ptr<libcamera::FrameBuffer> sourceBuffer_;
++	/* The same picture as the sensor sent it, if apps may ask for that */
++	std::shared_ptr<libcamera::FrameBuffer> rawBuffer_;
+ 	/* Earlier pictures with the same exposure, to merge into a photo */
+ 	struct Earlier {
+ 		std::shared_ptr<libcamera::FrameBuffer> buffer;
+diff --git a/src/android/camera_stream.cpp b/src/android/camera_stream.cpp
+index 9382fca..d436a01 100644
+--- a/src/android/camera_stream.cpp
++++ b/src/android/camera_stream.cpp
+@@ -16,6 +16,7 @@
+ #include <libcamera/formats.h>
+ 
+ #include "jpeg/post_processor_jpeg.h"
++#include "raw/post_processor_raw.h"
+ #include "yuv/post_processor_rgb.h"
+ #include "yuv/post_processor_yuv.h"
+ 
+@@ -116,6 +117,10 @@ int CameraStream::configure()
+ 				postProcessor_ = std::make_unique<PostProcessorYuv>();
+ 			break;
+ 
++		case formats::R16:
++			postProcessor_ = std::make_unique<PostProcessorRaw>();
++			break;
++
+ 		case formats::MJPEG:
+ 			postProcessor_ = std::make_unique<PostProcessorJpeg>(cameraDevice_);
+ 			break;
+diff --git a/src/android/meson.build b/src/android/meson.build
+index e4e74df..e62d5a1 100644
+--- a/src/android/meson.build
++++ b/src/android/meson.build
+@@ -33,6 +33,9 @@ android_hal_sources = files([
+     'camera_stream.cpp',
+     'flash.cpp',
+     'hal_framebuffer.cpp',
++    'raw/colour.cpp',
++    'raw/noise.cpp',
++    'raw/post_processor_raw.cpp',
+     'yuv/post_processor_rgb.cpp',
+     'yuv/post_processor_yuv.cpp'
+ ])
+diff --git a/src/android/raw/colour.cpp b/src/android/raw/colour.cpp
+new file mode 100644
+index 0000000..c0c6a53
+--- /dev/null
++++ b/src/android/raw/colour.cpp
+@@ -0,0 +1,153 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * What apps need to know about the colours of raw pictures
++ */
++
++#include "colour.h"
++
++#include <algorithm>
++#include <vector>
++
++#include <libcamera/base/file.h>
++#include <libcamera/base/log.h>
++#include <libcamera/base/utils.h>
++
++#include "libcamera/internal/matrix.h"
++#include "libcamera/internal/yaml_parser.h"
++
++using namespace libcamera;
++
++LOG_DECLARE_CATEGORY(HAL)
++
++namespace {
++
++using Matrix3 = Matrix<double, 3, 3>;
++using Values = std::vector<double>;
++
++/* Linear sRGB to XYZ, for its white D65 */
++const Matrix3 kSrgbToXyz{ { 0.4124564, 0.3575761, 0.1804375,
++			    0.2126729, 0.7151522, 0.0721750,
++			    0.0193339, 0.1191920, 0.9503041 } };
++/* Bradford cone response */
++const Matrix3 kBradford{ { 0.8951, 0.2664, -0.1614,
++			   -0.7502, 1.7135, 0.0367,
++			   0.0389, -0.0685, 1.0296 } };
++
++const std::array<double, 3> kWhiteA{ 1.09850, 1.0, 0.35585 };
++const std::array<double, 3> kWhiteD50{ 0.96422, 1.0, 0.82521 };
++const std::array<double, 3> kWhiteD65{ 0.95047, 1.0, 1.08883 };
++
++Matrix3 diagonal(double a, double b, double c)
++{
++	return Matrix3{ { a, 0, 0, 0, b, 0, 0, 0, c } };
++}
++
++/* How a colour under one white looks under another */
++Matrix3 adapt(const std::array<double, 3> &from, const std::array<double, 3> &to)
++{
++	std::array<double, 3> ratio;
++	for (unsigned int i = 0; i < 3; i++) {
++		double source = 0, target = 0;
++		for (unsigned int j = 0; j < 3; j++) {
++			source += kBradford[i][j] * from[j];
++			target += kBradford[i][j] * to[j];
++		}
++		ratio[i] = target / source;
++	}
++	return kBradford.inverse() * diagonal(ratio[0], ratio[1], ratio[2]) * kBradford;
++}
++
++/* The values for a colour temperature, from a list in rising order */
++Values interpolate(const ValueNode &list, const char *name, size_t count, double ct)
++{
++	Values before;
++	double beforeCt = 0;
++
++	for (const auto &entry : list.asList()) {
++		const Values values = entry[name].get<Values>().value_or(Values{});
++		const double entryCt = entry["ct"].get<double>(0);
++		if (values.size() != count || entryCt <= beforeCt)
++			return {};
++
++		if (entryCt >= ct) {
++			if (before.empty())
++				return values;
++			const double part = (ct - beforeCt) / (entryCt - beforeCt);
++			for (size_t i = 0; i < count; i++)
++				before[i] += (values[i] - before[i]) * part;
++			return before;
++		}
++		before = values;
++		beforeCt = entryCt;
++	}
++
++	return before;
++}
++
++std::array<double, 9> toArray(const Matrix3 &matrix)
++{
++	std::array<double, 9> values;
++	for (unsigned int i = 0; i < 9; i++)
++		values[i] = matrix[i / 3][i % 3];
++	return values;
++}
++
++} /* namespace */
++
++std::optional<RawColour> readRawColour(const std::string &sensorModel)
++{
++	File file;
++	for (const auto &dir : utils::split(IPA_CONFIG_DIR, ":")) {
++		file.setFileName(dir + "/softisp/" + sensorModel + ".yaml");
++		if (file.exists())
++			break;
++	}
++	if (!file.open(File::OpenModeFlag::ReadOnly)) {
++		LOG(HAL, Warning) << "No tuning for " << sensorModel;
++		return std::nullopt;
++	}
++
++	const std::unique_ptr<ValueNode> root = YamlParser::parse(file);
++	if (!root)
++		return std::nullopt;
++
++	const ValueNode *gains = nullptr;
++	const ValueNode *matrices = nullptr;
++	int32_t blackLevel = -1;
++	for (const auto &algorithm : (*root)["algorithms"].asList()) {
++		if (algorithm.contains("Awb"))
++			gains = &algorithm["Awb"]["colourGains"];
++		if (algorithm.contains("Ccm"))
++			matrices = &algorithm["Ccm"]["ccms"];
++		if (algorithm.contains("BlackLevel"))
++			blackLevel = algorithm["BlackLevel"]["blackLevel"].get<int32_t>(-1);
++	}
++	if (!gains || !matrices || blackLevel < 0)
++		return std::nullopt;
++
++	RawColour colour;
++	/* The tuning counts it in 16 bits. */
++	colour.blackLevel = blackLevel >> 6;
++
++	for (const auto &[light, ct, white] : { std::tuple{ &colour.a, 2856.0, kWhiteA },
++						std::tuple{ &colour.d65, 6504.0, kWhiteD65 } }) {
++		const Values gain = interpolate(*gains, "gains", 2, ct);
++		const Values ccm = interpolate(*matrices, "ccm", 9, ct);
++		if (gain.empty() || ccm.empty() || gain[0] <= 0 || gain[1] <= 0)
++			return std::nullopt;
++
++		/* White balanced colours of the sensor to XYZ for D65 */
++		const Matrix3 toXyz = kSrgbToXyz *
++				      Matrix3{ std::span<const double, 9>(ccm.data(), 9) };
++		bool ok = false;
++		const Matrix3 fromXyz = toXyz.inverse(&ok);
++		if (!ok)
++			return std::nullopt;
++
++		light->forward = toArray(adapt(kWhiteD65, kWhiteD50) * toXyz);
++		light->colour = toArray(diagonal(1 / gain[0], 1, 1 / gain[1]) *
++					fromXyz * adapt(white, kWhiteD65));
++	}
++
++	return colour;
++}
+diff --git a/src/android/raw/colour.h b/src/android/raw/colour.h
+new file mode 100644
+index 0000000..e4fddd0
+--- /dev/null
++++ b/src/android/raw/colour.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * What apps need to know about the colours of raw pictures
++ */
++
++#pragma once
++
++#include <array>
++#include <optional>
++#include <string>
++
++/*
++ * As in the DNG specification, for standard light A and D65. All matrices are in
++ * the order of rows.
++ */
++struct RawColour {
++	struct Light {
++		/* From XYZ to the colours of the sensor */
++		std::array<double, 9> colour;
++		/* From white balanced colours of the sensor to XYZ for D50 */
++		std::array<double, 9> forward;
++	};
++	Light a;
++	Light d65;
++	/* Of all pixels, in 10 bits */
++	int32_t blackLevel;
++};
++
++/* From the tuning file that the software ISP uses for this sensor */
++std::optional<RawColour> readRawColour(const std::string &sensorModel);
+diff --git a/src/android/raw/noise.cpp b/src/android/raw/noise.cpp
+new file mode 100644
+index 0000000..bb62ea6
+--- /dev/null
++++ b/src/android/raw/noise.cpp
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * How much noise raw pictures have
++ *
++ * Measured from the difference of two pictures with the same settings, at 5 to 7
++ * gains over the whole range of each sensor. The light part follows the gain
++ * within 4 % up to a gain of 16. The OV50A has up to 30 % less above that.
++ */
++
++#include "noise.h"
++
++std::optional<RawNoiseModel> RawNoiseModel::create(const std::string &sensorModel)
++{
++	if (sensorModel == "ov50a")
++		return RawNoiseModel{ 5.16e-5, 1.14e-8, 4.87e-7 };
++	if (sensorModel == "hi1336")
++		return RawNoiseModel{ 1.82e-4, 9.02e-8, 2.62e-7 };
++	if (sensorModel == "ov32b40")
++		return RawNoiseModel{ 1.44e-4, 7.17e-8, 3.52e-7 };
++
++	return std::nullopt;
++}
+diff --git a/src/android/raw/noise.h b/src/android/raw/noise.h
+new file mode 100644
+index 0000000..0cfa89d
+--- /dev/null
++++ b/src/android/raw/noise.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * How much noise raw pictures have
++ */
++
++#pragma once
++
++#include <optional>
++#include <string>
++
++/*
++ * For a pixel of brightness x, from 0 (black) to 1 (white), the variance is
++ * scale * x + offset. Light adds the first part and reading the sensor the second.
++ */
++struct RawNoise {
++	double scale;
++	double offset;
++};
++
++class RawNoiseModel
++{
++public:
++	static std::optional<RawNoiseModel> create(const std::string &sensorModel);
++
++	RawNoise at(double gain) const
++	{
++		return { light_ * gain, read_ * gain * gain + fixed_ };
++	}
++
++private:
++	RawNoiseModel(double light, double read, double fixed)
++		: light_(light), read_(read), fixed_(fixed)
++	{
++	}
++
++	double light_;
++	double read_;
++	double fixed_;
++};
+diff --git a/src/android/raw/post_processor_raw.cpp b/src/android/raw/post_processor_raw.cpp
+new file mode 100644
+index 0000000..07ab9c6
+--- /dev/null
++++ b/src/android/raw/post_processor_raw.cpp
+@@ -0,0 +1,88 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Unpack 10-bit Bayer pictures to the 16-bit ones that Android apps read
++ */
++
++#include "post_processor_raw.h"
++
++#include <errno.h>
++#include <linux/dma-buf.h>
++
++#include <libcamera/base/log.h>
++
++#include <libcamera/formats.h>
++
++#include "libcamera/internal/dma_buf_allocator.h"
++#include "libcamera/internal/formats.h"
++#include "libcamera/internal/mapped_framebuffer.h"
++
++#include "../jpeg/parallel.h"
++
++using namespace libcamera;
++
++LOG_DEFINE_CATEGORY(RawPost)
++
++int PostProcessorRaw::configure(const StreamConfiguration &inCfg,
++				const StreamConfiguration &outCfg)
++{
++	const PixelFormatInfo &info = PixelFormatInfo::info(inCfg.pixelFormat);
++	if (info.colourEncoding != PixelFormatInfo::ColourEncodingRAW ||
++	    info.bitsPerPixel != 10 || !info.packed ||
++	    outCfg.pixelFormat != formats::R16 ||
++	    outCfg.size.width % 4 || inCfg.size.width < outCfg.size.width ||
++	    inCfg.size.height < outCfg.size.height) {
++		LOG(RawPost, Error) << "Can't convert " << inCfg.toString()
++				    << " to " << outCfg.toString();
++		return -EINVAL;
++	}
++
++	/* The same part that the software ISP shows, on a whole colour pattern */
++	const unsigned int x = ((inCfg.size.width - outCfg.size.width) / 2) & ~3U;
++	const unsigned int y = ((inCfg.size.height - outCfg.size.height) / 2) & ~1U;
++
++	size_ = outCfg.size;
++	sourceStride_ = inCfg.stride;
++	offset_ = y * sourceStride_ + x / 4 * 5;
++
++	return 0;
++}
++
++void PostProcessorRaw::process(Camera3RequestDescriptor::StreamBuffer *streamBuffer)
++{
++	CameraBuffer *destination = streamBuffer->dstBuffer.get();
++	const DmaSyncer sync(streamBuffer->srcBuffer->planes()[0].fd,
++			     DmaSyncer::SyncType::Read);
++	const MappedFrameBuffer source(streamBuffer->srcBuffer,
++				       MappedFrameBuffer::MapFlag::Read);
++	const std::span<uint8_t> output = destination->plane(0);
++	const unsigned int stride = destination->stride(0);
++	const size_t rowLength = size_.width / 4 * 5;
++
++	if (!source.isValid() || stride < size_.width * 2 ||
++	    output.size() < static_cast<size_t>(stride) * size_.height ||
++	    source.planes()[0].size() < offset_ +
++		static_cast<size_t>(sourceStride_) * (size_.height - 1) + rowLength) {
++		LOG(RawPost, Error) << "Failed to map a buffer";
++		processComplete.emit(streamBuffer, PostProcessor::Status::Error);
++		return;
++	}
++
++	const uint8_t *in = source.planes()[0].data() + offset_;
++	parallelRows(size_.height, [&](unsigned int first, unsigned int end) {
++		for (unsigned int y = first; y < end; y++) {
++			const uint8_t *src = in + static_cast<size_t>(y) * sourceStride_;
++			uint16_t *dst = reinterpret_cast<uint16_t *>(
++				output.data() + static_cast<size_t>(y) * stride);
++
++			/* Four bytes with the high bits, then one with the low bits */
++			for (unsigned int x = 0; x < size_.width; x += 4, src += 5, dst += 4) {
++				dst[0] = src[0] << 2 | (src[4] & 3);
++				dst[1] = src[1] << 2 | (src[4] >> 2 & 3);
++				dst[2] = src[2] << 2 | (src[4] >> 4 & 3);
++				dst[3] = src[3] << 2 | src[4] >> 6;
++			}
++		}
++	});
++
++	processComplete.emit(streamBuffer, PostProcessor::Status::Success);
++}
+diff --git a/src/android/raw/post_processor_raw.h b/src/android/raw/post_processor_raw.h
+new file mode 100644
+index 0000000..32aa875
+--- /dev/null
++++ b/src/android/raw/post_processor_raw.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Unpack 10-bit Bayer pictures to the 16-bit ones that Android apps read
++ */
++
++#pragma once
++
++#include <libcamera/geometry.h>
++
++#include "../post_processor.h"
++
++class PostProcessorRaw : public PostProcessor
++{
++public:
++	int configure(const libcamera::StreamConfiguration &inCfg,
++		      const libcamera::StreamConfiguration &outCfg) override;
++	void process(Camera3RequestDescriptor::StreamBuffer *streamBuffer) override;
++
++private:
++	libcamera::Size size_;
++	unsigned int sourceStride_ = 0;
++	/* Of the first pixel in the source picture */
++	unsigned int offset_ = 0;
++};

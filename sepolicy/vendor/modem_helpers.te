@@ -1,0 +1,29 @@
+# rmtfs: gives the modem access to its settings partitions.
+type rmtfs, domain;
+type rmtfs_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(rmtfs)
+allow rmtfs self:qipcrtr_socket create_socket_perms_no_ioctl;
+allow rmtfs self:capability net_admin;
+allow rmtfs rmtfs_device:chr_file rw_file_perms;
+r_dir_file(rmtfs, sysfs_rmtfs)
+allow rmtfs mnt_vendor_file:dir search;
+allow rmtfs vendor_modem_ram_file:dir r_dir_perms;
+allow rmtfs vendor_modem_ram_file:file rw_file_perms;
+allow rmtfs vendor_modem_ram_file:lnk_file r_file_perms;
+allow rmtfs block_device:dir search;
+allow rmtfs modem_block_device:blk_file rw_file_perms;
+
+# tqftpserv: serves files to the modem and keeps the ones it writes.
+type tqftpserv, domain;
+type tqftpserv_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(tqftpserv)
+allow tqftpserv self:qipcrtr_socket create_socket_perms_no_ioctl;
+allow tqftpserv vendor_modem_data_file:dir create_dir_perms;
+allow tqftpserv vendor_modem_data_file:file create_file_perms;
+r_dir_file(tqftpserv, sysfs_remoteproc)
+r_dir_file(tqftpserv, vendor_firmware_file)
+r_dir_file(tqftpserv, vendor_fsg_file)
+allow tqftpserv sysfs_firmware_path:file r_file_perms;
+
+# installd asks every mounted filesystem whether it has quotas; the carrier settings have none.
+dontaudit installd { vendor_dsp_file vendor_fsg_file }:filesystem quotaget;

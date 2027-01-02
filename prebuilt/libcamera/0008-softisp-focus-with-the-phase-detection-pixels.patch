@@ -1,0 +1,1462 @@
+Subject: [PATCH] softisp: focus with the phase detection pixels
+
+The OV50A sends them as a second stream next to the picture. Receive it in the
+simple pipeline handler, and compare the pictures through the left and the right
+half of the lens in the same cells as the sharpness.
+
+The shift between them tells how far the lens has to go and in which direction.
+So it goes there directly instead of past the best position and back. Contrast
+takes over where the phase is not clear, checks the result in an area that the
+app chose, and still does all the work for sensors without these pixels.
+
+Both numbers in the tuning file were measured with a series of lens positions.
+---
+diff --git a/include/libcamera/internal/software_isp/phase_stats.h b/include/libcamera/internal/software_isp/phase_stats.h
+new file mode 100644
+index 0000000..6ce6c4f
+--- /dev/null
++++ b/include/libcamera/internal/software_isp/phase_stats.h
+@@ -0,0 +1,53 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Statistics of the phase detection pixels of a sensor
++ */
++
++#pragma once
++
++#include <array>
++#include <stdint.h>
++#include <vector>
++
++#include <libcamera/geometry.h>
++
++namespace libcamera {
++
++/**
++ * \brief How well the left and the right picture of a cell match
++ */
++struct PhaseCell {
++	/** \brief Largest shift that is tried, in samples of one picture */
++	static constexpr int kMaxShift = 6;
++
++	/** \brief Sum of squared differences for shifts from -kMaxShift on */
++	std::array<uint64_t, 2 * kMaxShift + 1> cost;
++	/** \brief Number of samples in each sum, 0 if there are too few */
++	uint32_t samples;
++};
++
++/**
++ * \brief Compare the left and the right picture of phase detection pixels
++ *
++ * The samples of both pictures take turns on each line, 10 bits packed as on
++ * the CSI-2 bus.
++ */
++class PhaseStats
++{
++public:
++	void configure(const Size &size, unsigned int stride, unsigned int blackLevel);
++	void process(const uint8_t *data, const Rectangle &window,
++		     unsigned int columns, unsigned int rows, PhaseCell *cells);
++
++private:
++	void add(const uint8_t *line, unsigned int first, unsigned int count);
++
++	Size size_;
++	unsigned int stride_ = 0;
++	int blackLevel_ = 0;
++	/* The two pictures of a line, and the edges in them */
++	std::array<std::vector<int16_t>, 2> line_;
++	std::array<std::vector<int16_t>, 2> edge_;
++};
++
++} /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+index b3d3c31..519607f 100644
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -86,8 +86,12 @@ public:
+ 
+ 	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output);
+ 
++	void configurePhase(const Size &size, unsigned int stride, unsigned int blackLevel);
++	void queuePhaseBuffer(FrameBuffer *buffer);
++
+ 	Signal<FrameBuffer *> inputBufferReady;
+ 	Signal<FrameBuffer *> outputBufferReady;
++	Signal<FrameBuffer *> phaseBufferReady;
+ 	Signal<uint32_t, uint32_t> ispStatsReady;
+ 	Signal<uint32_t, const ControlList &> metadataReady;
+ 	Signal<const ControlList &> setSensorControls;
+@@ -99,6 +103,7 @@ private:
+ 	void statsReady(uint32_t frame, uint32_t bufferId);
+ 	void inputReady(FrameBuffer *input);
+ 	void outputReady(FrameBuffer *output);
++	void phaseReady(FrameBuffer *buffer);
+ 	std::unique_ptr<Debayer> debayer_;
+ 	Thread ispWorkerThread_;
+ 	SharedMemObject<DebayerParams> sharedParams_;
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index a3a0394..ffd6d49 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -10,6 +10,7 @@
+ #include <array>
+ #include <stdint.h>
+ 
++#include "libcamera/internal/software_isp/phase_stats.h"
+ #include "libcamera/internal/vector.h"
+ 
+ namespace libcamera {
+@@ -89,6 +90,18 @@ struct SwIspStats {
+ 	 * \brief The cells, row by row
+ 	 */
+ 	std::array<Focus, kFocusColumns * kFocusRows> focus_;
++	/**
++	 * \brief The phase detection pixels in the same cells
++	 */
++	std::array<PhaseCell, kFocusColumns * kFocusRows> phase_;
++	/**
++	 * \brief Number of cells in \a phase_, 0 if there is nothing new
++	 */
++	unsigned int phaseCells_;
++	/**
++	 * \brief The frame that \a phase_ belongs to, which may be the one before
++	 */
++	uint32_t phaseFrame_;
+ 	/**
+ 	 * \brief Number of cells in use, 0 without a measurement
+ 	 *
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 2a09b09..13f98b4 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -22,6 +22,7 @@
+ 
+ #include "libcamera/internal/bayer_format.h"
+ #include "libcamera/internal/shared_mem_object.h"
++#include "libcamera/internal/software_isp/phase_stats.h"
+ #include "libcamera/internal/software_isp/swisp_stats.h"
+ 
+ #include "benchmark.h"
+@@ -61,6 +62,10 @@ public:
+ 	void processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input);
+ 	void processFocus(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input);
+ 
++	void configurePhase(const Size &size, unsigned int stride, unsigned int blackLevel);
++	void processPhase(MappedFrameBuffer &input, uint64_t timestamp);
++	void setFrameTime(uint32_t frame, uint64_t timestamp);
++
+ 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+ 	{
+ 		if (frame % kStatPerNumFrames)
+@@ -114,6 +119,7 @@ private:
+ 	void focusStats10P(const uint8_t *src, const uint8_t *next, unsigned int y, SwIspStats &stats);
+ 	void zoneStats10P(const uint8_t *src, unsigned int y, SwIspStats &stats);
+ 	void processQuadBayerFrame(MappedFrameBuffer &in);
++	void sharePhase();
+ 
+ 	processFrameFn processFrame_;
+ 
+@@ -142,6 +148,20 @@ private:
+ 	bool quadBayer_;
+ 	BayerFormat::Order quadBayerOrder_ = BayerFormat::RGGB;
+ 
++	/* The phase detection pixels, measured but not shared yet */
++	PhaseStats phaseStats_;
++	Size inputSize_;
++	Size phaseSize_;
++	std::array<PhaseCell, SwIspStats::kFocusColumns * SwIspStats::kFocusRows> phase_;
++	unsigned int phaseCells_ = 0;
++	uint64_t phaseTime_ = 0;
++	/* The last two frames and when they arrived */
++	struct FrameTime {
++		uint32_t frame;
++		uint64_t timestamp;
++	};
++	std::array<FrameTime, 2> frameTimes_ = {};
++
+ 	std::vector<SwIspStats> stats_;
+ 	SharedMemObject<SwIspStats> sharedStats_;
+ 	Benchmark bench_;
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index 19476ed..7871154 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -1,6 +1,10 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ /*
+- * Contrast based continuous autofocus
++ * Continuous autofocus from phase detection and contrast
++ *
++ * If the sensor detects the phase, each frame tells how far the lens has to go
++ * and in which direction. It then goes there directly, and follows. Contrast
++ * takes over where that is not clear, like in the dark, and for other sensors.
+  *
+  * A scan starts where the lens is and climbs towards the sharper side, turning
+  * around if it gets worse. That way the picture does not blur more than it has
+@@ -37,6 +41,21 @@ namespace {
+ constexpr unsigned int kSettleCount = 3;
+ constexpr unsigned int kChangedCount = 3;
+ 
++/* The phase comes with every frame, and these are in frames. */
++constexpr unsigned int kPhaseSettle = 5;
++/* Out of focus for so long before the lens moves. A noisy frame is no reason. */
++constexpr unsigned int kPhaseAway = 3;
++/* Contrast takes over when the phase is not clear for so long. */
++constexpr unsigned int kPhaseUnclear = 10;
++/* In focus is closer than this share of the range... */
++constexpr double kPhaseNear = 0.03;
++/* ...and out of focus farther than this. */
++constexpr double kPhaseFar = 0.05;
++/* A smaller error shows in the average of so many frames, and is worth a small move. */
++constexpr unsigned int kPhaseRest = 15;
++/* Go this much of the way. The rest is measured better from there. */
++constexpr double kPhaseShare = 0.9;
++
+ /* The lens moves once in this many frames. */
+ constexpr uint32_t kStepFrames = 2;
+ /* First frame that was taken entirely after a move */
+@@ -99,6 +118,12 @@ int Af::init(IPAContext &context, const ValueNode &tuningData)
+ 	tuningRest_ = tuningData["rest"].get<int32_t>(-1);
+ 	/* Range of positions that look equally sharp with all pixels of the sensor */
+ 	tuningDepth_ = tuningData["depth"].get<int32_t>(0);
++	/*
++	 * Shift of the phase detection pixels in samples for 1000 lens units, and
++	 * how far the position without any is from the one of the sharpest picture
++	 */
++	tuningSlope_ = tuningData["phase"]["slope"].get<double>(0) / 1000;
++	tuningOffset_ = tuningData["phase"]["offset"].get<double>(0);
+ 	if (tuningDepth_ > 0)
+ 		context.ctrlMap[&controls::draft::FocusPosition] = ControlInfo(0, 65535, 0);
+ 
+@@ -147,6 +172,13 @@ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 		rest_ = std::clamp(tuningRest_, min_, max_);
+ 	step_ = std::max((max_ - min_) / kSteps, 1);
+ 
++	phase_.configure(tuningSlope_, tuningOffset_, min_, max_);
++	phased_ = false;
++	checked_ = false;
++	readAt_ = -1;
++	unclear_ = 0;
++	away_ = 0;
++
+ 	moves_.clear();
+ 
+ 	if (context.activeState.af.resume >= 0) {
+@@ -454,6 +486,156 @@ void Af::finish(IPAContext &context, uint32_t frame, int32_t position, bool focu
+ 	move(context, frame, position);
+ }
+ 
++/* In focus as far as the phase tells */
++void Af::arrive(IPAContext &context)
++{
++	const int32_t position = context.activeState.af.position;
++
++	context.activeState.af.first = false;
++	state_ = State::Hold;
++	focused_ = true;
++	rested_ = 0;
++	drift_ = 0;
++	good_ = position;
++	context.activeState.af.focus = position;
++	if (tuningDepth_ > 0)
++		context.activeState.af.stack = FocusMap::others(phase_.peaks(), position,
++								tuningDepth_);
++	LOG(IPASoftIspAf, Debug)
++		<< "In focus at " << position;
++}
++
++/* Whether to wait for the phase once more. Contrast takes over if not. */
++bool Af::unclear()
++{
++	if (!phased_ || ++unclear_ < kPhaseUnclear)
++		return phased_;
++
++	doubt();
++	return false;
++}
++
++/* What contrast knows is from before. A lens under way has to arrive. */
++void Af::doubt()
++{
++	phased_ = false;
++	resetMap();
++	reference_.clear();
++	scanned_.clear();
++	retries_ = 0;
++	checking_ = false;
++	count_ = kSettleCount - 1;
++	if (state_ == State::Track)
++		state_ = State::Settle;
++}
++
++/*
++ * Go where the phase shows. False if it does not tell, and contrast has to.
++ */
++bool Af::track(IPAContext &context, uint32_t frame, const SwIspStats *stats)
++{
++	if (!phase_.enabled())
++		return false;
++	if (stats->phaseCells_ > 1)
++		checked_ = false;
++	if (checked_)
++		return false;
++	/* Nothing new, or the lens moved during that frame */
++	if (!stats->phaseCells_)
++		return unclear();
++	const std::optional<int32_t> position = positionOf(stats->phaseFrame_);
++	if (!position || *position != context.activeState.af.position)
++		return phased_;
++
++	if (map_.cells() != stats->phaseCells_) {
++		const bool one = stats->phaseCells_ == 1;
++		map_.reset(one ? 1 : SwIspStats::kFocusColumns, one ? 1 : SwIspStats::kFocusRows,
++			   min_, max_, step_);
++	}
++
++	int32_t target;
++	if (!phase_.estimate({ stats->phase_.data(), stats->phaseCells_ }, map_.weights(),
++			     *position, target)) {
++		away_ = 0;
++		return unclear();
++	}
++
++	unclear_ = 0;
++	if (!phased_) {
++		phased_ = true;
++		away_ = 0;
++		count_ = 0;
++		targets_.clear();
++		if (state_ == State::Search || state_ == State::Fine)
++			state_ = State::Track;
++	}
++
++	const int32_t way = target - *position;
++	const int32_t range = max_ - min_;
++
++	LOG(IPASoftIspAf, Debug)
++		<< "phase state " << static_cast<int>(state_) << " frame " << stats->phaseFrame_
++		<< " at " << *position << " to " << target
++		<< " clear " << phase_.peaks().size();
++
++	switch (state_) {
++	case State::Settle:
++		/* The first ones may still be of another area, or badly exposed. */
++		if (++count_ < kPhaseSettle)
++			return true;
++		state_ = State::Track;
++		break;
++
++	case State::Hold:
++		if (locked_ || mode_ != controls::AfModeContinuous || paused_) {
++			away_ = 0;
++			rested_ = 0;
++			return true;
++		}
++
++		rested_++;
++		drift_ += (way - drift_) / std::min(rested_, kPhaseRest);
++		if (rested_ >= kPhaseRest && std::abs(drift_) > range * kPhaseNear) {
++			move(context, frame, *position + std::lround(drift_));
++			arrive(context);
++			return true;
++		}
++
++		/* The same way each time, or it is only noise. */
++		if (std::abs(way) < range * kPhaseFar || (away_ && way * way_ < 0)) {
++			away_ = 0;
++			return true;
++		}
++		way_ = way > 0 ? 1 : -1;
++		if (++away_ < kPhaseAway)
++			return true;
++		state_ = State::Track;
++		break;
++
++	default:
++		break;
++	}
++
++	away_ = 0;
++	const int32_t next = std::clamp<int32_t>(*position + std::lround(way * kPhaseShare),
++						 min_, max_);
++	if (std::abs(way) < range * kPhaseNear || next == *position) {
++		if (stats->phaseCells_ > 1) {
++			arrive(context);
++			return true;
++		}
++		if (readAt_ == *position && readings_.size() == 1) {
++			doubt();
++			checked_ = true;
++			startCheck(context, frame);
++		}
++		return true;
++	}
++
++	move(context, frame, next);
++	return true;
++}
++
+ void Af::prepare([[maybe_unused]] IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		 [[maybe_unused]] IPAFrameContext &frameContext, DebayerParams *params)
+ {
+@@ -511,6 +693,9 @@ void Af::queueRequest([[maybe_unused]] IPAContext &context,
+ 		}
+ 	}
+ 
++	if (changed || trigger)
++		checked_ = false;
++
+ 	/* Sharpness of another window does not compare with the reference */
+ 	if (changed && state_ == State::Hold) {
+ 		reference_.clear();
+@@ -541,10 +726,14 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 		return;
+ 	}
+ 
+-	if (!stats->focusCells_)
++	if (stats->focusCells_) {
++		read(context, stats);
++		readAt_ = positionOf(frame).value_or(-1);
++	}
++
++	if (track(context, frame, stats) || !stats->focusCells_)
+ 		return;
+ 
+-	read(context, stats);
+ 	const std::optional<int32_t> position = positionOf(frame);
+ 
+ 	if (_LOG_CATEGORY(IPASoftIspAf)().severity() <= LogDebug) {
+@@ -578,6 +767,7 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 
+ 	switch (state_) {
+ 	case State::Settle:
++	case State::Track:
+ 		if (++count_ >= kSettleCount)
+ 			startScan(context, frame);
+ 		break;
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+index c7e1dc9..b8dff1d 100644
+--- a/src/ipa/softisp/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -14,6 +14,7 @@
+ 
+ #include "algorithm.h"
+ #include "focus_map.h"
++#include "phase_focus.h"
+ 
+ namespace libcamera {
+ 
+@@ -41,6 +42,8 @@ private:
+ 	enum class State {
+ 		Off,
+ 		Settle,
++		/* On the way that the phase shows */
++		Track,
+ 		Search,
+ 		Fine,
+ 		Hold,
+@@ -67,12 +70,18 @@ private:
+ 	void search(IPAContext &context, uint32_t frame);
+ 	void fine(IPAContext &context, uint32_t frame);
+ 	void finish(IPAContext &context, uint32_t frame, int32_t position, bool focused);
++	bool track(IPAContext &context, uint32_t frame, const SwIspStats *stats);
++	void arrive(IPAContext &context);
++	bool unclear();
++	void doubt();
+ 
+ 	/* From the tuning file, in lens units. A max of 0 means the full range. */
+ 	int32_t tuningMin_ = 0;
+ 	int32_t tuningMax_ = 0;
+ 	int32_t tuningRest_ = -1;
+ 	int32_t tuningDepth_ = 0;
++	double tuningSlope_ = 0;
++	double tuningOffset_ = 0;
+ 
+ 	State state_ = State::Off;
+ 	int32_t mode_ = 0;
+@@ -91,6 +100,24 @@ private:
+ 	int32_t rest_ = 0;
+ 	int32_t step_ = 0;
+ 
++	PhaseFocus phase_;
++	/* Whether the phase decides now, and frames in a row where it was not clear */
++	bool phased_ = false;
++	unsigned int unclear_ = 0;
++	/* Frames in a row out of focus, and the way to go in the last one */
++	unsigned int away_ = 0;
++	int32_t way_ = 0;
++	/* The average way to go while at rest, and of how many frames */
++	double drift_ = 0;
++	/*
++	 * An area that the app chose is a single cell, without others to compare
++	 * with. The phase shows the way there and contrast has the last word.
++	 */
++	bool checked_ = false;
++	/* Where the lens was for the last readings, or -1 */
++	int32_t readAt_ = -1;
++	unsigned int rested_ = 0;
++
+ 	/* What the lens was told of late, oldest first */
+ 	std::deque<Move> moves_;
+ 	/* Sharpness at each position of this scan */
+diff --git a/src/ipa/softisp/algorithms/focus_map.cpp b/src/ipa/softisp/algorithms/focus_map.cpp
+index d7f5bbc..2f8b76f 100644
+--- a/src/ipa/softisp/algorithms/focus_map.cpp
++++ b/src/ipa/softisp/algorithms/focus_map.cpp
+@@ -286,6 +286,13 @@ std::vector<int32_t> FocusMap::others(int32_t position, int32_t depth) const
+ 		if (one.clear && one.top() > one.worst * kSure)
+ 			peaks.push_back(one.peak());
+ 	}
++
++	return others(std::move(peaks), position, depth);
++}
++
++std::vector<int32_t> FocusMap::others(std::vector<int32_t> peaks, int32_t position,
++				      int32_t depth)
++{
+ 	if (peaks.size() < 2)
+ 		return {};
+ 
+diff --git a/src/ipa/softisp/algorithms/focus_map.h b/src/ipa/softisp/algorithms/focus_map.h
+index b1af021..69b3ee9 100644
+--- a/src/ipa/softisp/algorithms/focus_map.h
++++ b/src/ipa/softisp/algorithms/focus_map.h
+@@ -42,6 +42,8 @@ public:
+ 	double expected(unsigned int cell, int32_t position) const;
+ 	/* More positions for a picture that is sharp all over, if POSITION is not enough */
+ 	std::vector<int32_t> others(int32_t position, int32_t depth) const;
++	static std::vector<int32_t> others(std::vector<int32_t> peaks, int32_t position,
++					   int32_t depth);
+ 
+ 	bool explored(int32_t position) const { return samples_.count(position); }
+ 	int32_t first() const { return samples_.begin()->first; }
+diff --git a/src/ipa/softisp/algorithms/meson.build b/src/ipa/softisp/algorithms/meson.build
+index 7281ffc..ef8f8d2 100644
+--- a/src/ipa/softisp/algorithms/meson.build
++++ b/src/ipa/softisp/algorithms/meson.build
+@@ -8,5 +8,6 @@ softisp_ipa_algorithms = files([
+     'blc.cpp',
+     'ccm.cpp',
+     'focus_map.cpp',
++    'phase_focus.cpp',
+     'lsc.cpp',
+ ])
+diff --git a/src/ipa/softisp/algorithms/phase_focus.cpp b/src/ipa/softisp/algorithms/phase_focus.cpp
+new file mode 100644
+index 0000000..04d0857
+--- /dev/null
++++ b/src/ipa/softisp/algorithms/phase_focus.cpp
+@@ -0,0 +1,144 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Distance to the focus position from phase detection pixels
++ *
++ * The pictures through the left and the right half of the lens are shifted
++ * against each other when out of focus. The shift grows in proportion to the
++ * way the lens has to go, and its sign tells the direction. So one frame is
++ * enough to know where to go, and the lens never has to pass the best position
++ * to find it.
++ */
++
++#include "phase_focus.h"
++
++#include <algorithm>
++#include <cmath>
++
++namespace libcamera {
++
++namespace ipa::softisp::algorithms {
++
++namespace {
++
++/* A match has to be this much better than the worst. Repeating patterns are not. */
++constexpr double kMatch = 0.35;
++/* Neighbouring samples share noise, which makes the error larger by this. */
++constexpr double kNoiseFactor = 1.7;
++/* No cell is more exact than this share of the lens range... */
++constexpr double kExact = 0.02;
++/* ...and one with a larger error than this says nothing. */
++constexpr double kUnclear = 0.1;
++/* Cells this close together are of the same thing. */
++constexpr double kTogether = 0.07;
++/* The lens cannot go there. A match that says so is a wrong one. */
++constexpr double kOutside = 0.05;
++/* This share of the picture has to be clear. */
++constexpr double kLeastShare = 0.1;
++/* How much more the closest things count than the farthest */
++constexpr double kNearer = 1.0;
++/* How much more the things count that are in focus now */
++constexpr double kStay = 1.25;
++
++} /* namespace */
++
++void PhaseFocus::configure(double slope, double offset, int32_t min, int32_t max)
++{
++	slope_ = slope;
++	offset_ = offset;
++	min_ = min;
++	max_ = max;
++	peaks_.clear();
++}
++
++/* The bottom of a parabola through the best match and the ones next to it */
++bool PhaseFocus::measure(const PhaseCell &cell, double &shift, double &error) const
++{
++	if (!cell.samples)
++		return false;
++
++	const auto best = std::min_element(cell.cost.begin(), cell.cost.end());
++	if (best == cell.cost.begin() || best + 1 == cell.cost.end())
++		return false;
++
++	const double worst = *std::max_element(cell.cost.begin(), cell.cost.end());
++	if (*best > kMatch * worst)
++		return false;
++
++	const double before = best[-1], middle = best[0], after = best[1];
++	const double bend = before - 2 * middle + after;
++	if (bend <= 0)
++		return false;
++
++	shift = std::distance(cell.cost.begin(), best) - PhaseCell::kMaxShift +
++		(before - after) / (2 * bend);
++	error = kNoiseFactor * std::sqrt(4 * middle / cell.samples / bend);
++	return true;
++}
++
++bool PhaseFocus::estimate(std::span<const PhaseCell> cells, const std::vector<double> &weights,
++			  int32_t position, int32_t &target)
++{
++	struct Vote {
++		double position;
++		double weight;
++	};
++	std::vector<Vote> votes;
++	const double range = std::max(max_ - min_, 1);
++	double share = 0;
++
++	peaks_.clear();
++	if (!enabled() || cells.size() != weights.size())
++		return false;
++
++	for (unsigned int i = 0; i < cells.size(); i++) {
++		double shift, error;
++		if (!measure(cells[i], shift, error))
++			continue;
++		error = std::max(error / slope_ / range, kExact);
++		if (error > kUnclear)
++			continue;
++
++		const double way = position - shift / slope_ - offset_;
++		if (way < min_ - kOutside * range || way > max_ + kOutside * range)
++			continue;
++		const double peak = std::clamp<double>(way, min_, max_);
++
++		/* What is far out of focus is less exact, but must not lose for that. */
++		const double sure = std::pow(kExact / error, 2);
++		votes.push_back({ peak, weights[i] * (0.5 + 0.5 * sure) *
++						(1 + kNearer * (peak - min_) / range) });
++		peaks_.push_back(std::lround(peak));
++		share += weights[i];
++	}
++	if (share < kLeastShare)
++		return false;
++
++	double chosen = 0, strongest = 0;
++	for (const Vote &vote : votes) {
++		double support = 0;
++		for (const Vote &other : votes) {
++			const double distance = (other.position - vote.position) / range / kTogether;
++			support += other.weight * std::exp(-distance * distance);
++		}
++		if (std::abs(vote.position - position) < range * kTogether)
++			support *= kStay;
++		if (support > strongest) {
++			strongest = support;
++			chosen = vote.position;
++		}
++	}
++
++	double sum = 0, total = 0;
++	for (const Vote &vote : votes) {
++		if (std::abs(vote.position - chosen) > range * kTogether)
++			continue;
++		sum += vote.weight * vote.position;
++		total += vote.weight;
++	}
++	target = std::lround(sum / total);
++	return true;
++}
++
++} /* namespace ipa::softisp::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/phase_focus.h b/src/ipa/softisp/algorithms/phase_focus.h
+new file mode 100644
+index 0000000..4145f59
+--- /dev/null
++++ b/src/ipa/softisp/algorithms/phase_focus.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Distance to the focus position from phase detection pixels
++ */
++
++#pragma once
++
++#include <span>
++#include <stdint.h>
++#include <vector>
++
++#include "libcamera/internal/software_isp/phase_stats.h"
++
++namespace libcamera {
++
++namespace ipa::softisp::algorithms {
++
++class PhaseFocus
++{
++public:
++	void configure(double slope, double offset, int32_t min, int32_t max);
++	bool enabled() const { return slope_ > 0; }
++
++	/*
++	 * Where most of the picture is sharp, seen from a lens position. False if
++	 * too little of it is clear. What is in focus already is preferred.
++	 */
++	bool estimate(std::span<const PhaseCell> cells, const std::vector<double> &weights,
++		      int32_t position, int32_t &target);
++
++	/* The same for each of the cells that were clear in the last estimate */
++	const std::vector<int32_t> &peaks() const { return peaks_; }
++
++private:
++	bool measure(const PhaseCell &cell, double &shift, double &error) const;
++
++	/* Samples of shift for each unit of the lens */
++	double slope_ = 0;
++	/* Lens position without any shift, less the one where the picture is sharpest */
++	double offset_ = 0;
++	int32_t min_ = 0;
++	int32_t max_ = 0;
++	std::vector<int32_t> peaks_;
++};
++
++} /* namespace ipa::softisp::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index f55eb23..df25487 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -191,6 +191,22 @@ LOG_DEFINE_CATEGORY(SimplePipeline)
+ 
+ class SimplePipelineHandler;
+ 
++/*
++ * Some sensors send the pixels that detect the phase as a second stream next to
++ * the picture. It has a size of its own, and there is no way to ask for it.
++ */
++struct PhaseStream {
++	std::string sensor;
++	Size picture;
++	uint32_t code;
++	Size size;
++	unsigned int blackLevel;
++};
++
++static const PhaseStream kPhaseStreams[] = {
++	{ "ov50a", { 4096, 3072 }, MEDIA_BUS_FMT_SRGGB10_1X10, { 2048, 768 }, 64 },
++};
++
+ struct SimpleFrameInfo {
+ 	SimpleFrameInfo(uint32_t f, Request *r, bool m)
+ 		: frame(f), request(r), metadataRequired(m), metadataProcessed(false)
+@@ -296,6 +312,11 @@ public:
+ 	void imageBufferReady(FrameBuffer *buffer);
+ 	void clearIncompleteRequests();
+ 
++	void findPhaseLinks();
++	int configurePhase(const V4L2SubdeviceFormat &format);
++	int startPhase();
++	void stopPhase();
++
+ 	unsigned int streamIndex(const Stream *stream) const
+ 	{
+ 		return stream - &streams_.front();
+@@ -347,6 +368,9 @@ public:
+ 	V4L2VideoDevice *video_;
+ 	V4L2Subdevice *frameStartEmitter_;
+ 
++	/* The way of the phase detection pixels, from where it leaves that of the picture */
++	std::vector<MediaLink *> phaseLinks_;
++
+ 	std::vector<Configuration> configs_;
+ 	std::map<PixelFormat, std::vector<const Configuration *>> formats_;
+ 
+@@ -364,6 +388,9 @@ public:
+ 	std::unique_ptr<SoftwareIsp> swIsp_;
+ 	SimpleFrames frameInfo_;
+ 
++	V4L2VideoDevice *phaseVideo_ = nullptr;
++	std::vector<std::unique_ptr<FrameBuffer>> phaseBuffers_;
++
+ 	Rectangle scalerCrop_;
+ 
+ private:
+@@ -373,6 +400,8 @@ private:
+ 	void tryCompleteRequest(Request *request);
+ 	void conversionInputDone(FrameBuffer *buffer);
+ 	void conversionOutputDone(FrameBuffer *buffer);
++	void phaseBufferReady(FrameBuffer *buffer);
++	void phaseBufferDone(FrameBuffer *buffer);
+ 
+ 	void ispStatsReady(uint32_t frame, uint32_t bufferId);
+ 	void metadataReady(uint32_t frame, const ControlList &metadata);
+@@ -637,6 +666,7 @@ int SimpleCameraData::init()
+ 			swIsp_->metadataReady.connect(this, &SimpleCameraData::metadataReady);
+ 			swIsp_->setSensorControls.connect(this, &SimpleCameraData::setSensorControls);
+ 			swIsp_->setLensPosition.connect(this, &SimpleCameraData::setLensPosition);
++			swIsp_->phaseBufferReady.connect(this, &SimpleCameraData::phaseBufferDone);
+ 		}
+ 	}
+ 
+@@ -886,6 +916,158 @@ int SimpleCameraData::setupFormats(V4L2SubdeviceFormat *format,
+ 	return 0;
+ }
+ 
++/*
++ * The entity that receives the data has a source pad for each stream of the
++ * sensor. The picture is on one, and the next stream on the one after it.
++ */
++void SimpleCameraData::findPhaseLinks()
++{
++	if (std::none_of(std::begin(kPhaseStreams), std::end(kPhaseStreams),
++			 [&](const PhaseStream &s) { return s.sensor == sensor_->model(); }))
++		return;
++
++	for (const Entity &e : entities_) {
++		if (!e.sink || !e.source)
++			continue;
++
++		MediaPad *pad = nullptr;
++		for (MediaPad *other : e.entity->pads()) {
++			if (other->flags() & MEDIA_PAD_FL_SOURCE &&
++			    other->index() == e.source->index() + 1)
++				pad = other;
++		}
++
++		std::vector<MediaLink *> links;
++		while (pad && !pad->links().empty()) {
++			/* The first way is that of the picture for each of the pads. */
++			MediaLink *link = nullptr;
++			for (MediaLink *other : pad->links()) {
++				const std::string &name = other->sink()->entity()->name();
++				const bool used = std::any_of(entities_.begin(), entities_.end(),
++							      [&](const Entity &o) { return o.entity->name() == name; });
++				if (!used && other->sink()->index() == 0 && !link)
++					link = other;
++			}
++			if (!link)
++				break;
++			links.push_back(link);
++			MediaEntity *next = link->sink()->entity();
++			if (next->function() == MEDIA_ENT_F_IO_V4L) {
++				phaseLinks_ = links;
++				return;
++			}
++			pad = nullptr;
++			for (MediaPad *other : next->pads()) {
++				if (other->flags() & MEDIA_PAD_FL_SOURCE)
++					pad = other;
++			}
++		}
++	}
++}
++
++int SimpleCameraData::configurePhase(const V4L2SubdeviceFormat &format)
++{
++	SimplePipelineHandler *pipe = SimpleCameraData::pipe();
++	int ret;
++
++	phaseVideo_ = nullptr;
++	if (!swIsp_)
++		return 0;
++
++	swIsp_->configurePhase({}, 0, 0);
++	if (!useConversion_ || phaseLinks_.empty())
++		return 0;
++
++	const auto stream = std::find_if(std::begin(kPhaseStreams), std::end(kPhaseStreams),
++					 [&](const PhaseStream &s) {
++						 return s.sensor == sensor_->model() &&
++							s.picture == format.size && s.code == format.code;
++					 });
++	if (stream == std::end(kPhaseStreams))
++		return 0;
++
++	for (MediaLink *link : phaseLinks_) {
++		if (!(link->flags() & (MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE))) {
++			ret = link->setEnabled(true);
++			if (ret < 0)
++				return ret;
++		}
++
++		for (const MediaPad *pad : { link->source(), link->sink() }) {
++			V4L2Subdevice *subdev = pipe->subdev(pad->entity());
++			if (!subdev)
++				continue;
++			V4L2SubdeviceFormat phaseFormat = format;
++			phaseFormat.size = stream->size;
++			ret = subdev->setFormat(pad->index(), &phaseFormat);
++			if (ret < 0)
++				return ret;
++			if (phaseFormat.size != stream->size)
++				return -EINVAL;
++		}
++	}
++
++	V4L2VideoDevice *video = pipe->video(phaseLinks_.back()->sink()->entity());
++	V4L2DeviceFormat videoFormat;
++	BayerFormat packed = BayerFormat::fromMbusCode(format.code);
++	packed.packing = BayerFormat::Packing::CSI2;
++	videoFormat.fourcc = packed.toV4L2PixelFormat();
++	videoFormat.size = stream->size;
++	const V4L2PixelFormat wanted = videoFormat.fourcc;
++	ret = video->setFormat(&videoFormat);
++	if (ret < 0)
++		return ret;
++	if (videoFormat.size != stream->size || videoFormat.fourcc != wanted)
++		return -EINVAL;
++
++	swIsp_->configurePhase(stream->size, videoFormat.planes[0].bpl, stream->blackLevel);
++	phaseVideo_ = video;
++
++	return 0;
++}
++
++int SimpleCameraData::startPhase()
++{
++	constexpr unsigned int kBuffers = 4;
++
++	if (!phaseVideo_)
++		return 0;
++
++	int ret = phaseVideo_->allocateBuffers(kBuffers, &phaseBuffers_);
++	if (ret < 0)
++		return ret;
++
++	phaseVideo_->bufferReady.connect(this, &SimpleCameraData::phaseBufferReady);
++	for (std::unique_ptr<FrameBuffer> &buffer : phaseBuffers_)
++		phaseVideo_->queueBuffer(buffer.get());
++
++	return phaseVideo_->streamOn();
++}
++
++void SimpleCameraData::stopPhase()
++{
++	if (!phaseVideo_)
++		return;
++
++	phaseVideo_->streamOff();
++	phaseVideo_->releaseBuffers();
++	phaseVideo_->bufferReady.disconnect(this, &SimpleCameraData::phaseBufferReady);
++	phaseBuffers_.clear();
++}
++
++void SimpleCameraData::phaseBufferReady(FrameBuffer *buffer)
++{
++	if (buffer->metadata().status == FrameMetadata::FrameSuccess)
++		swIsp_->queuePhaseBuffer(buffer);
++	else if (buffer->metadata().status == FrameMetadata::FrameError)
++		phaseVideo_->queueBuffer(buffer);
++}
++
++void SimpleCameraData::phaseBufferDone(FrameBuffer *buffer)
++{
++	phaseVideo_->queueBuffer(buffer);
++}
++
+ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ {
+ 	SimplePipelineHandler *pipe = SimpleCameraData::pipe();
+@@ -1657,6 +1839,16 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 			data->rawStream_ = &data->streams_[i];
+ 	}
+ 
++	/* The camera works without them as well. */
++	ret = data->configurePhase(format);
++	if (ret < 0) {
++		LOG(SimplePipeline, Warning)
++			<< "No phase detection: " << strerror(-ret);
++		/* The sensor would wait for it. */
++		data->phaseLinks_.front()->setEnabled(false);
++		data->phaseLinks_.clear();
++	}
++
+ 	if (outputCfgs.empty())
+ 		return 0;
+ 
+@@ -1765,6 +1957,13 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 		return ret;
+ 	}
+ 
++	/* The sensor waits for both if they are linked. */
++	ret = data->startPhase();
++	if (ret < 0) {
++		stop(camera);
++		return ret;
++	}
++
+ 	if (data->useConversion_) {
+ 		if (data->converter_)
+ 			ret = data->converter_->start();
+@@ -1814,6 +2013,7 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 			data->swIsp_->stop();
+ 	}
+ 
++	data->stopPhase();
+ 	video->streamOff();
+ 	video->releaseBuffers();
+ 
+@@ -2043,6 +2243,10 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
+ 		for (SimpleCameraData::Entity &entity : data->entities_)
+ 			entities.insert(entity.entity);
+ 
++		data->findPhaseLinks();
++		for (MediaLink *link : data->phaseLinks_)
++			entities.insert(link->sink()->entity());
++
+ 		pipelines.push_back(std::move(data));
+ 	}
+ 
+diff --git a/src/libcamera/software_isp/debayer.cpp b/src/libcamera/software_isp/debayer.cpp
+index a038a99..ed812d4 100644
+--- a/src/libcamera/software_isp/debayer.cpp
++++ b/src/libcamera/software_isp/debayer.cpp
+@@ -11,6 +11,9 @@
+ 
+ #include "debayer.h"
+ 
++#include "libcamera/internal/mapped_framebuffer.h"
++#include "libcamera/internal/software_isp/swstats_cpu.h"
++
+ namespace libcamera {
+ 
+ /**
+@@ -339,4 +342,33 @@ bool Debayer::isStandardBayerOrder(BayerFormat::Order order)
+ 	       order == BayerFormat::GRBG || order == BayerFormat::RGGB;
+ }
+ 
++/**
++ * \brief Set up the buffers with phase detection pixels
++ * \param[in] size The size of these frames, or a null size if there are none
++ * \param[in] stride Bytes per line
++ * \param[in] blackLevel What a sample reads in the dark
++ */
++void Debayer::configurePhase(const Size &size, unsigned int stride, unsigned int blackLevel)
++{
++	stats().configurePhase(size, stride, blackLevel);
++}
++
++/**
++ * \brief Measure a frame of phase detection pixels
++ * \param[in] buffer The frame
++ *
++ * The phaseBufferReady signal is emitted when the buffer is no longer needed.
++ */
++void Debayer::processPhase(FrameBuffer *buffer)
++{
++	{
++		DmaSyncer syncer(buffer->planes()[0].fd, DmaSyncer::SyncType::Read);
++		MappedFrameBuffer mapped(buffer, MappedFrameBuffer::MapFlag::Read);
++		if (mapped.isValid())
++			stats().processPhase(mapped, buffer->metadata().timestamp);
++	}
++
++	phaseBufferReady.emit(buffer);
++}
++
+ } /* namespace libcamera */
+diff --git a/src/libcamera/software_isp/debayer.h b/src/libcamera/software_isp/debayer.h
+index 1e1bc0b..6cb66e8 100644
+--- a/src/libcamera/software_isp/debayer.h
++++ b/src/libcamera/software_isp/debayer.h
+@@ -29,6 +29,7 @@ namespace libcamera {
+ 
+ class CameraManager;
+ class FrameBuffer;
++class SwStatsCpu;
+ 
+ LOG_DECLARE_CATEGORY(Debayer)
+ 
+@@ -53,6 +54,9 @@ public:
+ 	virtual int start() { return 0; }
+ 	virtual void stop() {}
+ 
++	void configurePhase(const Size &size, unsigned int stride, unsigned int blackLevel);
++	void processPhase(FrameBuffer *buffer);
++
+ 	virtual SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) = 0;
+ 
+ 	virtual const SharedFD &getStatsFD() = 0;
+@@ -62,6 +66,7 @@ public:
+ 
+ 	Signal<FrameBuffer *> inputBufferReady;
+ 	Signal<FrameBuffer *> outputBufferReady;
++	Signal<FrameBuffer *> phaseBufferReady;
+ 
+ 	struct DebayerInputConfig {
+ 		Size patternSize;
+@@ -86,6 +91,7 @@ public:
+ 
+ private:
+ 	virtual Size patternSize(PixelFormat inputFormat) = 0;
++	virtual SwStatsCpu &stats() = 0;
+ 
+ protected:
+ 	void dmaSyncBegin(std::vector<DmaSyncer> &dmaSyncers, FrameBuffer *input, FrameBuffer *output);
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 91867ba..c1a41f4 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -1061,6 +1061,7 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	metadata.status = input->metadata().status;
+ 	metadata.sequence = input->metadata().sequence;
+ 	metadata.timestamp = input->metadata().timestamp;
++	stats_->setFrameTime(frame, metadata.timestamp);
+ 
+ 	MappedFrameBuffer in(input, MappedFrameBuffer::MapFlag::Read);
+ 	MappedFrameBuffer out(output, MappedFrameBuffer::MapFlag::Write);
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index e71b1a3..a654164 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -40,6 +40,7 @@ public:
+ 		      bool ccmEnabled,
+ 		      bool lscEnabled) override;
+ 	Size patternSize(PixelFormat inputFormat) override;
++	SwStatsCpu &stats() override { return *stats_; }
+ 	std::vector<PixelFormat> formats(PixelFormat input) override;
+ 	std::tuple<unsigned int, unsigned int>
+ 	strideAndFrameSize(const PixelFormat &outputFormat, const Size &size) override;
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 31f9e88..ec90512 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -648,6 +648,7 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	metadata.status = input->metadata().status;
+ 	metadata.sequence = input->metadata().sequence;
+ 	metadata.timestamp = input->metadata().timestamp;
++	stats_->setFrameTime(frame, metadata.timestamp);
+ 
+ 	const bool all = frame % SwStatsCpu::kStatPerNumFrames == 0;
+ 	std::optional<MappedFrameBuffer> inMapped;
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 10c8234..e8c02b8 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -51,6 +51,7 @@ public:
+ 		      bool lscEnabled) override;
+ 
+ 	Size patternSize(PixelFormat inputFormat) override;
++	SwStatsCpu &stats() override { return *stats_; }
+ 
+ 	std::vector<PixelFormat> formats(PixelFormat input) override;
+ 	std::tuple<unsigned int, unsigned int> strideAndFrameSize(const PixelFormat &outputFormat, const Size &size) override;
+diff --git a/src/libcamera/software_isp/meson.build b/src/libcamera/software_isp/meson.build
+index a7c7a18..6384bf8 100644
+--- a/src/libcamera/software_isp/meson.build
++++ b/src/libcamera/software_isp/meson.build
+@@ -25,6 +25,7 @@ libcamera_internal_sources += files([
+     'debayer_cpu.cpp',
+     'module_calibration.cpp',
+     'software_isp.cpp',
++    'phase_stats.cpp',
+     'swstats_cpu.cpp',
+ ])
+ 
+diff --git a/src/libcamera/software_isp/phase_stats.cpp b/src/libcamera/software_isp/phase_stats.cpp
+new file mode 100644
+index 0000000..94c31e3
+--- /dev/null
++++ b/src/libcamera/software_isp/phase_stats.cpp
+@@ -0,0 +1,133 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Statistics of the phase detection pixels of a sensor
++ *
++ * Half of these pixels see through the left part of the lens and half through
++ * the right one. Out of focus the two pictures are shifted against each other,
++ * by an amount that grows with the distance from focus and with a sign that
++ * tells the direction.
++ */
++
++#include "libcamera/internal/software_isp/phase_stats.h"
++
++#include <algorithm>
++
++namespace libcamera {
++
++namespace {
++
++/* Lines that are added up. Upright edges stay and noise goes. */
++constexpr int kLines = 4;
++/* Samples on each side that an edge takes. More find it in a blurred picture. */
++constexpr int kReach = 4;
++constexpr int kMargin = PhaseCell::kMaxShift + kReach;
++/* The difference in brightness between the two pictures is made up for in 1/256. */
++constexpr int kGainShift = 8;
++
++} /* namespace */
++
++void PhaseStats::configure(const Size &size, unsigned int stride, unsigned int blackLevel)
++{
++	size_ = size;
++	stride_ = stride;
++	blackLevel_ = blackLevel;
++	for (unsigned int i = 0; i < 2; i++) {
++		line_[i].assign(size.width / 2, 0);
++		edge_[i].assign(size.width / 2, 0);
++	}
++}
++
++/* Take the two pictures of a line apart and add them to those of the lines before */
++void PhaseStats::add(const uint8_t *line, unsigned int first, unsigned int count)
++{
++	int16_t *left = line_[0].data();
++	int16_t *right = line_[1].data();
++
++	/* Five bytes hold two samples of each. The last byte has the low bits. */
++	for (unsigned int i = first & ~1; i < first + count; i += 2) {
++		const uint8_t *src = line + i / 2 * 5;
++		left[i] += (src[0] << 2 | (src[4] & 3)) - blackLevel_;
++		right[i] += (src[1] << 2 | (src[4] >> 2 & 3)) - blackLevel_;
++		left[i + 1] += (src[2] << 2 | (src[4] >> 4 & 3)) - blackLevel_;
++		right[i + 1] += (src[3] << 2 | (src[4] >> 6 & 3)) - blackLevel_;
++	}
++}
++
++/**
++ * \brief Compare the two pictures in a grid of cells
++ * \param[in] data The frame
++ * \param[in] window The area the cells cover, in samples of one picture and lines
++ * \param[in] columns Number of cells across
++ * \param[in] rows Number of cells down
++ * \param[out] cells The cells, row by row
++ */
++void PhaseStats::process(const uint8_t *data, const Rectangle &window,
++			 unsigned int columns, unsigned int rows, PhaseCell *cells)
++{
++	std::fill_n(cells, columns * rows, PhaseCell{});
++
++	const int width = size_.width / 2;
++	const Rectangle area = window.boundedTo(Rectangle(kMargin, 0, width - 2 * kMargin,
++							  size_.height));
++	const int cellWidth = area.width / columns;
++	const int cellHeight = area.height / rows;
++	if (cellWidth < 4 * kMargin || cellHeight < 4 * kLines)
++		return;
++
++	for (unsigned int row = 0; row < rows; row++) {
++		const int top = area.y + row * cellHeight;
++
++		for (int y = top; y + kLines <= top + cellHeight; y += kLines) {
++			for (auto &line : line_)
++				std::fill(line.begin(), line.end(), 0);
++			for (int i = 0; i < kLines; i++)
++				add(data + (y + i) * stride_, area.x - kMargin,
++				    cellWidth * columns + 2 * kMargin);
++
++			for (unsigned int column = 0; column < columns; column++) {
++				PhaseCell &cell = cells[row * columns + column];
++				const int from = area.x + column * cellWidth;
++				const int16_t *left = line_[0].data() + from;
++				const int16_t *right = line_[1].data() + from;
++				int16_t *leftEdge = edge_[0].data() + from;
++				int16_t *rightEdge = edge_[1].data() + from;
++
++				int32_t leftSum = 1, rightSum = 1;
++				for (int x = 0; x < cellWidth; x++) {
++					leftSum += left[x];
++					rightSum += right[x];
++				}
++				/* Too dark */
++				if (leftSum <= cellWidth * kLines || rightSum <= cellWidth * kLines)
++					continue;
++
++				/* The lens shades one picture more than the other. */
++				const int32_t gain = std::clamp((leftSum << kGainShift) / rightSum,
++								64, 1024);
++
++				for (int x = -PhaseCell::kMaxShift; x < cellWidth + PhaseCell::kMaxShift; x++) {
++					int32_t leftStep = 0, rightStep = 0;
++					for (int i = 1; i <= kReach; i++) {
++						leftStep += left[x + i] - left[x - i];
++						rightStep += right[x + i] - right[x - i];
++					}
++					leftEdge[x] = leftStep;
++					rightEdge[x] = std::clamp(rightStep * gain >> kGainShift,
++								  -32767, 32767);
++				}
++
++				for (int shift = -PhaseCell::kMaxShift; shift <= PhaseCell::kMaxShift; shift++) {
++					uint64_t sum = 0;
++					for (int x = 0; x < cellWidth; x++) {
++						const int64_t diff = leftEdge[x] - rightEdge[x + shift];
++						sum += diff * diff;
++					}
++					cell.cost[shift + PhaseCell::kMaxShift] += sum;
++				}
++				cell.samples += cellWidth;
++			}
++		}
++	}
++}
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index 187e648..5958b93 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -149,6 +149,7 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, CameraSensor *sensor,
+ 
+ 	debayer_->inputBufferReady.connect(this, &SoftwareIsp::inputReady);
+ 	debayer_->outputBufferReady.connect(this, &SoftwareIsp::outputReady);
++	debayer_->phaseBufferReady.connect(this, &SoftwareIsp::phaseReady);
+ 
+ 	ipa_ = pipe->createIPA<ipa::softisp::IPAProxySoftIsp>(0, 0);
+ 	if (!ipa_) {
+@@ -471,6 +472,32 @@ void SoftwareIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *outpu
+ 			       ConnectionTypeQueued, frame, input, output, debayerParams_);
+ }
+ 
++/**
++ * \brief Set up the buffers with phase detection pixels
++ * \param[in] size The size of these frames, or a null size if there are none
++ * \param[in] stride Bytes per line
++ * \param[in] blackLevel What a sample reads in the dark
++ */
++void SoftwareIsp::configurePhase(const Size &size, unsigned int stride, unsigned int blackLevel)
++{
++	debayer_->configurePhase(size, stride, blackLevel);
++}
++
++/**
++ * \brief Queue a frame of phase detection pixels, which help to focus
++ * \param[in] buffer The frame, given back with the phaseBufferReady signal
++ */
++void SoftwareIsp::queuePhaseBuffer(FrameBuffer *buffer)
++{
++	if (ispWorkerThread_.isRunning())
++		debayer_->invokeMethod(&Debayer::processPhase, ConnectionTypeQueued, buffer);
++}
++
++void SoftwareIsp::phaseReady(FrameBuffer *buffer)
++{
++	phaseBufferReady.emit(buffer);
++}
++
+ void SoftwareIsp::saveIspParams([[maybe_unused]] uint32_t frame)
+ {
+ 	debayerParams_ = *sharedParams_;
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 71a89aa..1d50cf3 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -508,6 +508,7 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 	sharedStats_->focusCells_ = valid && focusLine_ ? focusColumns_ * focusRows_ : 0;
+ 
+ 	sharedStats_->valid = valid;
++	sharePhase();
+ 	statsReady.emit(frame, bufferId);
+ }
+ 
+@@ -556,6 +557,7 @@ int SwStatsCpu::setupStandardBayerOrder(BayerFormat::Order order)
+  */
+ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount)
+ {
++	inputSize_ = inputCfg.size;
+ 	stride_ = inputCfg.stride;
+ 	stats_.resize(statsBufferCount);
+ 	focusLine_ = false;
+@@ -887,7 +889,78 @@ void SwStatsCpu::processFocus(uint32_t frame, uint32_t bufferId, MappedFrameBuff
+ 	sharedStats_->valid = false;
+ 	sharedStats_->focus_ = stats.focus_;
+ 	sharedStats_->focusCells_ = focusColumns_ * focusRows_;
++	sharePhase();
+ 	statsReady.emit(frame, bufferId);
+ }
+ 
++/**
++ * \brief Set up the phase detection pixels, which come in buffers of their own
++ * \param[in] size The size of these frames, or a null size if there are none
++ * \param[in] stride Bytes per line
++ * \param[in] blackLevel What a sample reads in the dark
++ */
++void SwStatsCpu::configurePhase(const Size &size, unsigned int stride, unsigned int blackLevel)
++{
++	phaseSize_ = size;
++	phaseCells_ = 0;
++	frameTimes_ = {};
++	if (!size.isNull())
++		phaseStats_.configure(size, stride, blackLevel);
++}
++
++/**
++ * \brief Measure the phase detection pixels where sharpness is measured as well
++ * \param[in] input The frame with these pixels
++ * \param[in] timestamp The time it arrived
++ */
++void SwStatsCpu::processPhase(MappedFrameBuffer &input, uint64_t timestamp)
++{
++	if (phaseSize_.isNull() || inputSize_.isNull())
++		return;
++
++	placeFocusWindow();
++	const Rectangle window = focusWindow_.translatedBy(window_.topLeft())
++					 .scaledBy({ phaseSize_.width / 2, phaseSize_.height }, inputSize_);
++	phaseStats_.process(input.planes()[0].data(), window, focusColumns_, focusRows_,
++			    phase_.data());
++	phaseCells_ = focusColumns_ * focusRows_;
++	phaseTime_ = timestamp;
++}
++
++/**
++ * \brief Tell when a frame arrived, which links it to the phase detection pixels
++ * \param[in] frame The frame number
++ * \param[in] timestamp The time it arrived
++ */
++void SwStatsCpu::setFrameTime(uint32_t frame, uint64_t timestamp)
++{
++	frameTimes_ = { FrameTime{ frame, timestamp }, frameTimes_[0] };
++}
++
++/*
++ * Both kinds of pixels are sent at the same time, but take different ways. If
++ * the phase detection pixels come late they go with the next frame.
++ */
++void SwStatsCpu::sharePhase()
++{
++	/* Less than half of the shortest frame */
++	constexpr uint64_t kSameFrame = 4000000;
++
++	sharedStats_->phaseCells_ = 0;
++	if (!phaseCells_)
++		return;
++
++	for (const FrameTime &time : frameTimes_) {
++		const uint64_t apart = std::max(time.timestamp, phaseTime_) -
++				       std::min(time.timestamp, phaseTime_);
++		if (apart > kSameFrame)
++			continue;
++		sharedStats_->phase_ = phase_;
++		sharedStats_->phaseFrame_ = time.frame;
++		sharedStats_->phaseCells_ = phaseCells_;
++		phaseCells_ = 0;
++		return;
++	}
++}
++
+ } /* namespace libcamera */

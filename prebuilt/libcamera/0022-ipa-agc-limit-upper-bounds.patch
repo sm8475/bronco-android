@@ -1,0 +1,52 @@
+Subject: [PATCH] ipa: libipa: agc: limit what an upper bound takes away
+
+A lamp that fills the part of the picture that a constraint looks at stays white
+until the lamp itself is exposed well, and all else is black. Let the tuning say how
+far the constraint may go.
+
+diff --git a/src/ipa/libipa/agc_mean_luminance.cpp b/src/ipa/libipa/agc_mean_luminance.cpp
+index e055e4c..fa429f3 100644
+--- a/src/ipa/libipa/agc_mean_luminance.cpp
++++ b/src/ipa/libipa/agc_mean_luminance.cpp
+@@ -223,7 +223,8 @@ int AgcMeanLuminance::parseConstraint(const ValueNode &modeDict, int32_t id)
+ 			return -EINVAL;
+ 		}
+ 
+-		AgcConstraint constraint = { bound, qLo, qHi, std::move(*yTarget) };
++		AgcConstraint constraint = { bound, qLo, qHi, std::move(*yTarget),
++					     content["mostStops"].get<double>(0) };
+ 		auto &constraints = constraintModes_[id];
+ 
+ 		if (idx)
+@@ -550,6 +551,7 @@ double AgcMeanLuminance::estimateInitialGain(const Traits &traits, double yTarge
+  */
+ double AgcMeanLuminance::constraintClampGain(const Params &params, double gain) const
+ {
++	const double wanted = gain;
+ 	auto applyConstraint = [&](const AgcConstraint &constraint) {
+ 		double lux = params.lux;
+ 
+@@ -574,6 +576,10 @@ double AgcMeanLuminance::constraintClampGain(const Params &params, double gain)
+ 			gain = newGain;
+ 		}
+ 
++		/* A lamp stays white in any case, so do not lose the rest for it. */
++		if (constraint.bound == AgcConstraint::Bound::Upper && constraint.mostStops > 0)
++			newGain = std::max(newGain, wanted / std::exp2(constraint.mostStops));
++
+ 		if (constraint.bound == AgcConstraint::Bound::Upper &&
+ 		    newGain < gain) {
+ 			LOG(AgcMeanLuminance, Debug)
+diff --git a/src/ipa/libipa/agc_mean_luminance.h b/src/ipa/libipa/agc_mean_luminance.h
+index f799618..71db555 100644
+--- a/src/ipa/libipa/agc_mean_luminance.h
++++ b/src/ipa/libipa/agc_mean_luminance.h
+@@ -38,6 +38,8 @@ public:
+ 		double qLo;
+ 		double qHi;
+ 		Pwl yTarget;
++		/* The most that an upper bound lowers the gain by, 0 for any */
++		double mostStops = 0;
+ 	};
+ 
+ 	struct Traits {

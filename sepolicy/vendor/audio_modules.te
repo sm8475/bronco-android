@@ -1,0 +1,9 @@
+# Loads the sound drivers and checks the card before the audio service uses it.
+bronco_script(audio_modules)
+bronco_load_modules(audio_modules)
+allow audio_modules audio_device:dir r_dir_perms;
+allow audio_modules audio_device:chr_file getattr;
+allow audio_modules sysfs_audio_bus:dir r_dir_perms;
+allow audio_modules sysfs_audio_bus:file rw_file_perms;
+allow audio_modules sysfs_audio_bus:lnk_file r_file_perms;
+set_prop(audio_modules, vendor_bronco_prop)

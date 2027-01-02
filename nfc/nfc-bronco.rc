@@ -1,0 +1,9 @@
+# The aggregator offers the enable and interrupt pins of the chip and no others. Create it
+# before vendor.modules loads more GPIO chips, so that its number stays the same.
+on late-fs
+    write /sys/bus/platform/drivers/gpio-aggregator/new_device "f100000.pinctrl 34,46"
+
+service vendor.nfc-default /vendor/bin/hw/android.hardware.nfc-service.bronco /dev/i2c-1 /dev/gpiochip7 gpio-aggregator.0 0 1
+    class hal
+    user nfc
+    group nfc

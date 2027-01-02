@@ -1,0 +1,433 @@
+Subject: [PATCH] radio-hal: IMS calls on standalone 5G
+
+Accept IMS traffic there, and read the 5G class of a bearer, which comes in
+another message than on 4G.
+---
+diff --git a/crates/qmi/src/qos.rs b/crates/qmi/src/qos.rs
+index 57f2be4..4ed6577 100644
+--- a/crates/qmi/src/qos.rs
++++ b/crates/qmi/src/qos.rs
+@@ -3,9 +3,9 @@
+ //! QMI QOS (Quality of Service, 0x04): the dedicated bearers ("flows") the
+ //! network adds to a data connection, such as the one for a call's voice.
+ //!
+-//! Bind Mux Data Port is from libqmi's `data/qmi-service-qos.json`. Set IP
+-//! Family, Event Report and its TLVs are named after what an SM8475 modem
+-//! reported while a VoLTE call was set up and ended.
++//! Bind Mux Data Port is from libqmi's `data/qmi-service-qos.json`. The other
++//! messages and TLVs are named after what an SM8475 modem reported while a
++//! VoLTE call was set up and ended, and while it joined standalone 5G.
+ 
+ use crate::service::typed_client;
+ use crate::tlv::TlvIter;
+@@ -19,6 +19,8 @@ pub mod msg {
+     pub const EVENT_REPORT: u16 = 0x0001;
+     pub const SET_IP_FAMILY: u16 = 0x002a;
+     pub const BIND_MUX_DATA_PORT: u16 = 0x002b;
++    pub const REGISTER_FLOW_STATUS: u16 = 0x002f;
++    pub const FLOW_STATUS: u16 = 0x0031;
+ }
+ 
+ /// [`Flow::state`].
+@@ -58,12 +60,23 @@ pub struct Flow {
+     /// [`flow_state`].
+     pub state: u8,
+     pub qci: Option<u8>,
++    /// On 5G, from [`parse_flow_status`].
++    pub nr: Option<NrFlow>,
+     pub uplink: Option<Rate>,
+     pub downlink: Option<Rate>,
+     pub uplink_filters: Vec<Filter>,
+     pub downlink_filters: Vec<Filter>,
+ }
+ 
++/// What only 5G has.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct NrFlow {
++    /// The 5G class: 1 voice, 5 IMS signalling, 6 and up data.
++    pub five_qi: u32,
++    /// The flow's number in its connection.
++    pub qfi: u32,
++}
++
+ fn array<const N: usize>(v: &[u8]) -> Option<[u8; N]> {
+     v.get(..N)?.try_into().ok()
+ }
+@@ -166,6 +179,17 @@ pub fn parse_event_report(m: &Message) -> Vec<Flow> {
+     flows
+ }
+ 
++/// The flow and its [`NrFlow`] of a Flow Status indication; `None` for the
++/// default bearer, and for a flow on 4G.
++pub fn parse_flow_status(m: &Message) -> Option<(u32, NrFlow)> {
++    let field = |id| u32_at(m.tlv(id)?, 0);
++    let nr = NrFlow {
++        five_qi: field(0x17)?,
++        qfi: field(0x18)?,
++    };
++    Some((field(0x01)?, nr))
++}
++
+ typed_client!(
+     /// QOS client.
+     Qos,
+@@ -174,7 +198,7 @@ typed_client!(
+ 
+ impl<T: Transport> Qos<T> {
+     /// Asks for the flows of `family` on the data connection `mux_id`, as
+-    /// Event Report indications.
++    /// Event Report and Flow Status indications.
+     pub fn watch(
+         &mut self,
+         ep: Endpoint,
+@@ -189,6 +213,7 @@ impl<T: Transport> Qos<T> {
+         self.client.call(msg::SET_IP_FAMILY, &family, timeout)?;
+         let on = TlvWriter::new().put(0x10, &1u8).finish().expect(fixed);
+         self.client.call(msg::EVENT_REPORT, &on, timeout)?;
++        self.client.call(msg::REGISTER_FLOW_STATUS, &on, timeout)?;
+         Ok(())
+     }
+ }
+@@ -217,6 +242,7 @@ mod tests {
+             (msg::BIND_MUX_DATA_PORT, vec![], vec![]),
+             (msg::SET_IP_FAMILY, vec![], vec![]),
+             (msg::EVENT_REPORT, vec![], vec![]),
++            (msg::REGISTER_FLOW_STATUS, vec![], vec![]),
+         ]);
+         let ep = Endpoint {
+             ep_type: endpoint_type::EMBEDDED,
+@@ -228,6 +254,7 @@ mod tests {
+         assert_eq!(sent_payload(&mock, 0), (0x002b, bind));
+         assert_eq!(sent_payload(&mock, 1), (0x002a, vec![1, 1, 0, 6]));
+         assert_eq!(sent_payload(&mock, 2), (0x0001, vec![0x10, 1, 0, 1]));
++        assert_eq!(sent_payload(&mock, 3), (0x002f, vec![0x10, 1, 0, 1]));
+     }
+ 
+     /// The layout of a VoLTE call's report, with an example address.
+@@ -275,6 +302,7 @@ mod tests {
+             id: 501,
+             state: flow_state::ACTIVATED,
+             qci: Some(1),
++            nr: None,
+             uplink: rate,
+             downlink: rate,
+             uplink_filters: vec![Filter {
+@@ -293,6 +321,20 @@ mod tests {
+         assert_eq!(parse_event_report(&m), vec![want]);
+     }
+ 
++    /// The layout on standalone 5G, when the IMS connection came up.
++    #[test]
++    fn nr_flow() {
++        let status = |fields: &[Vec<u8>]| {
++            let m = fields.concat();
++            parse_flow_status(&Message::new(MessageType::Indication, 0, msg::FLOW_STATUS, m).unwrap())
++        };
++        let id = tlv(0x01, &[0x99, 1, 0, 0, 1, 0, 0, 0, 0]);
++        let class = [tlv(0x17, &[5, 0, 0, 0]), tlv(0x18, &[5, 0, 0, 0])].concat();
++        let want = NrFlow { five_qi: 5, qfi: 5 };
++        assert_eq!(status(&[id.clone(), class]), Some((409, want)));
++        assert_eq!(status(&[id]), None);
++    }
++
+     #[test]
+     fn end_of_flow_and_short_reports() {
+         let m = report(&[tlv(0x10, &[0xf5, 1, 0, 0, 0, flow_state::DELETED])]);
+diff --git a/daemons/radio-hal/src/data.rs b/daemons/radio-hal/src/data.rs
+index bc87c12..8459a41 100644
+--- a/daemons/radio-hal/src/data.rs
++++ b/daemons/radio-hal/src/data.rs
+@@ -37,6 +37,7 @@ use crate::rmnet::{LinkSpec, Links};
+ use qmi::wds::{self, CurrentSettings, Endpoint, StartNetwork, StartResult};
+ use qmi::{dpm, qos, wda, Transport};
+ use ril_core::data::{self, cause, CallPlan, DataCallResult, DataProfile};
++use std::collections::BTreeMap;
+ use std::fmt;
+ use std::io;
+ use std::net::IpAddr;
+@@ -303,6 +304,7 @@ pub struct Leg<T: Transport> {
+     pub qos: Option<qos::Qos<T>>,
+     /// The dedicated bearers that are up.
+     pub flows: Vec<qos::Flow>,
++    pub nr_flows: BTreeMap<u32, qos::NrFlow>,
+ }
+ 
+ impl<T: Transport> Leg<T> {
+@@ -320,19 +322,25 @@ impl<T: Transport> Leg<T> {
+         while matches!(c.process(Some(Duration::ZERO)), Ok(true)) {}
+         let before = self.flows.clone();
+         while let Ok(Some(m)) = c.next_indication(Some(Duration::ZERO)) {
++            if m.msg_id() == qos::msg::FLOW_STATUS {
++                if let Some((id, nr)) = qos::parse_flow_status(&m) {
++                    self.nr_flows.insert(id, nr);
++                }
++                continue;
++            }
+             if m.msg_id() != qos::msg::EVENT_REPORT {
+                 continue;
+             }
+             for f in qos::parse_event_report(&m) {
+                 match f.state {
+                     qos::flow_state::ACTIVATED | qos::flow_state::MODIFIED => {
+-                        info!("dedicated bearer {} up, QCI {:?}", f.id, f.qci);
+                         self.flows.retain(|o| o.id != f.id);
+                         self.flows.push(f);
+                     }
+                     qos::flow_state::DELETED => {
+                         info!("dedicated bearer {} gone", f.id);
+                         self.flows.retain(|o| o.id != f.id);
++                        self.nr_flows.remove(&f.id);
+                     }
+                     // Whether the flow may send right now.
+                     _ => {}
+@@ -342,6 +350,14 @@ impl<T: Transport> Leg<T> {
+         if c.is_gone() {
+             self.qos = None;
+             self.flows.clear();
++            self.nr_flows.clear();
++        }
++        // The two messages come in any order.
++        for f in &mut self.flows {
++            f.nr = self.nr_flows.get(&f.id).copied();
++            if !before.iter().any(|o| o.id == f.id) {
++                info!("dedicated bearer {} up, QCI {:?}, {:?}", f.id, f.qci, f.nr);
++            }
+         }
+         self.flows != before
+     }
+@@ -778,6 +794,7 @@ impl<T: Transport> DataSetup<T> {
+             settings,
+             qos,
+             flows: Vec::new(),
++            nr_flows: BTreeMap::new(),
+         })
+     }
+ }
+diff --git a/daemons/radio-hal/src/hal/convert.rs b/daemons/radio-hal/src/hal/convert.rs
+index 734350d..20a1e39 100644
+--- a/daemons/radio-hal/src/hal/convert.rs
++++ b/daemons/radio-hal/src/hal/convert.rs
+@@ -376,7 +376,8 @@ pub fn data_profile(p: &data::DataProfileInfo::DataProfileInfo) -> d::DataProfil
+     }
+ }
+ 
+-fn qos_session(f: &Flow) -> data::QosSession::QosSession {
++/// `None` while the modem hasn't told the flow's class.
++fn qos_session(f: &Flow) -> Option<data::QosSession::QosSession> {
+     let kbps = |r: Option<Rate>| {
+         let r = r.unwrap_or_default();
+         data::QosBandwidth::QosBandwidth {
+@@ -414,20 +415,31 @@ fn qos_session(f: &Flow) -> data::QosSession::QosSession {
+             r#precedence: f.precedence.map_or(-1, i32::from),
+         }
+     };
+-    data::QosSession::QosSession {
+-        r#qosSessionId: f.id as i32,
+-        r#qos: data::Qos::Qos::Eps(data::EpsQos::EpsQos {
+-            r#qci: f.qci.unwrap_or(0).into(),
++    let qos = match f.nr {
++        Some(nr) => data::Qos::Qos::Nr(data::NrQos::NrQos {
++            r#fiveQi: nr.five_qi as i32,
++            r#downlink: kbps(f.downlink),
++            r#uplink: kbps(f.uplink),
++            r#qfi: nr.qfi as i8,
++            r#averagingWindowMs: 0,
++            r#averagingWindowMillis: data::NrQos::AVERAGING_WINDOW_UNKNOWN,
++        }),
++        None => data::Qos::Qos::Eps(data::EpsQos::EpsQos {
++            r#qci: f.qci?.into(),
+             r#downlink: kbps(f.downlink),
+             r#uplink: kbps(f.uplink),
+         }),
++    };
++    Some(data::QosSession::QosSession {
++        r#qosSessionId: f.id as i32,
++        r#qos: qos,
+         r#qosFilters: f
+             .uplink_filters
+             .iter()
+             .map(|x| filter(x, true))
+             .chain(f.downlink_filters.iter().map(|x| filter(x, false)))
+             .collect(),
+-    }
++    })
+ }
+ 
+ pub fn data_call_result(r: &d::DataCallResult) -> data::SetupDataCallResult::SetupDataCallResult {
+@@ -453,7 +465,7 @@ pub fn data_call_result(r: &d::DataCallResult) -> data::SetupDataCallResult::Set
+         r#pcscf: r.pcscf.clone(),
+         r#mtuV4: r.mtu_v4,
+         r#mtuV6: r.mtu_v6,
+-        r#qosSessions: r.flows.iter().map(qos_session).collect(),
++        r#qosSessions: r.flows.iter().filter_map(qos_session).collect(),
+         ..Default::default()
+     }
+ }
+diff --git a/daemons/radio-hal/src/hal/ims.rs b/daemons/radio-hal/src/hal/ims.rs
+index 82faf6f..e7510c8 100644
+--- a/daemons/radio-hal/src/hal/ims.rs
++++ b/daemons/radio-hal/src/hal/ims.rs
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: Apache-2.0
++use ril_core::aidl::RadioTechnology;
+ use super::*;
+ use a::ConnectionFailureInfo::{
+     ConnectionFailureInfo, ConnectionFailureReason::ConnectionFailureReason as Reason,
+@@ -42,6 +43,14 @@ pub(super) fn lost(reason: ImsLoss) -> ConnectionFailureInfo {
+     }
+ }
+ 
++fn radio_technology(n: AccessNetwork) -> Option<RadioTechnology> {
++    match n {
++        AccessNetwork::EUTRAN => Some(RadioTechnology::Lte),
++        AccessNetwork::NGRAN => Some(RadioTechnology::Nr),
++        _ => None,
++    }
++}
++
+ impl binder::Interface for RadioIms {}
+ impl a::IRadioIms::IRadioIms for RadioIms {
+     fn setResponseFunctions(
+@@ -61,9 +70,13 @@ impl a::IRadioIms::IRadioIms for RadioIms {
+         reg: &a::ImsRegistration::ImsRegistration,
+     ) -> binder::Result<()> {
+         let voice = reg.regState == a::ImsRegistrationState::ImsRegistrationState::REGISTERED
+-            && reg.accessNetworkType == AccessNetwork::EUTRAN
+             && reg.capabilities & a::ImsRegistration::IMS_MMTEL_CAPABILITY_VOICE != 0;
+-        let e = if self.slot.with(|r| r.ims_registration(voice)) {
++        let rat = radio_technology(reg.accessNetworkType);
++        let taken = self.slot.with(|r| {
++            let here = !voice || rat.is_some_and(|rat| r.on_rat(rat));
++            r.ims_registration(voice && here) && here
++        });
++        let e = if taken {
+             error::NONE
+         } else {
+             error::INVALID_STATE
+@@ -80,15 +93,21 @@ impl a::IRadioIms::IRadioIms for RadioIms {
+         direction: a::ImsCall::Direction::Direction,
+     ) -> binder::Result<()> {
+         use a::ImsCall::Direction::Direction;
+-        if network != AccessNetwork::EUTRAN
+-            || !matches!(kind, Traffic::REGISTRATION | Traffic::VOICE)
+-            || !matches!(direction, Direction::INCOMING | Direction::OUTGOING)
+-        {
+-            return self.respond(|r| r.startImsTrafficResponse(&info(serial, UNSUPPORTED), None));
+-        }
++        let rat = match radio_technology(network) {
++            Some(rat)
++                if matches!(kind, Traffic::REGISTRATION | Traffic::VOICE)
++                    && matches!(direction, Direction::INCOMING | Direction::OUTGOING) =>
++            {
++                rat
++            }
++            _ => {
++                return self
++                    .respond(|r| r.startImsTrafficResponse(&info(serial, UNSUPPORTED), None))
++            }
++        };
+         let active = self
+             .slot
+-            .with(|r| r.start_ims(token, kind == Traffic::VOICE));
++            .with(|r| r.on_rat(rat) && r.start_ims(token, kind == Traffic::VOICE));
+         let failure = (!active).then(|| lost(ImsLoss::Ineligible));
+         self.respond(|r| r.startImsTrafficResponse(&info(serial, error::NONE), failure.as_ref()))
+     }
+diff --git a/daemons/radio-hal/src/radio/ims.rs b/daemons/radio-hal/src/radio/ims.rs
+index 7a31ea3..507234f 100644
+--- a/daemons/radio-hal/src/radio/ims.rs
++++ b/daemons/radio-hal/src/radio/ims.rs
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: Apache-2.0
+ use super::*;
++use ril_core::aidl::RadioTechnology;
+ use std::collections::BTreeMap;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -61,11 +62,17 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
+ 
+     fn ims_cid(&self) -> Option<i32> {
+         let reg = self.state.data_registration();
++        // The modem has no known field for the 5G network's voice offer;
++        // there the IMS registration decides.
++        let offered = match reg.rat {
++            RadioTechnology::Lte => self.lte_info().and_then(|i| i.ims_voice) == Some(true),
++            RadioTechnology::Nr => true,
++            _ => false,
++        };
+         if self.data.calls_sim != self.sim_id()
+             || self.data_gate().is_err()
+             || !reg.reg_state.is_registered()
+-            || reg.rat != ril_core::aidl::RadioTechnology::Lte
+-            || self.lte_info().and_then(|i| i.ims_voice) != Some(true)
++            || !offered
+         {
+             return None;
+         }
+@@ -78,6 +85,11 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
+         calls.next().is_none().then_some(cid)
+     }
+ 
++    /// Whether the phone is on the network the IMS stack speaks of.
++    pub fn on_rat(&self, rat: RadioTechnology) -> bool {
++        self.state.data_registration().rat == rat
++    }
++
+     pub fn ims_registration(&mut self, voice: bool) -> bool {
+         self.ims.voice_cid = if voice { self.ims_cid() } else { None };
+         self.revalidate_ims();
+diff --git a/daemons/radio-hal/src/radio.rs b/daemons/radio-hal/src/radio.rs
+index 5529b19..ca4e58e 100644
+--- a/daemons/radio-hal/src/radio.rs
++++ b/daemons/radio-hal/src/radio.rs
+@@ -5674,10 +5674,17 @@ mod data_tests {
+         r.process_data();
+         assert_eq!(ids(&r), [5]);
+         assert_eq!(told(&r), n + 1);
++        // On 5G the class comes in a message of its own.
++        let status = [0x01, 4, 0, 5, 0, 0, 0, 0x17, 4, 0, 1, 0, 0, 0, 0x18, 4, 0, 2, 0, 0, 0];
++        d.qos_svc().indicate(qmi::qos::msg::FLOW_STATUS, &status);
++        r.process_data();
++        let want = qmi::qos::NrFlow { five_qi: 1, qfi: 2 };
++        assert_eq!(r.data_call_list()[1].flows[0].nr, Some(want));
++        assert_eq!(told(&r), n + 2);
+         report(5, qmi::qos::flow_state::DELETED);
+         r.process_data();
+         assert!(ids(&r).is_empty());
+-        assert_eq!(told(&r), n + 2);
++        assert_eq!(told(&r), n + 3);
+         let watch = r.data_watch();
+         d.qos_svc().gone();
+         r.process_data();
+@@ -5780,6 +5787,19 @@ mod data_tests {
+         assert!(r.callbacks().log().is_empty());
+     }
+ 
++    #[test]
++    fn ims_on_standalone_5g() {
++        let (m, _d, mut r) = active_ims();
++        let mut nr = lte_home_tlvs();
++        nr[8] = nas::radio_interface::NR5G as u8;
++        m.nas.indicate(nas::msg::SERVING_SYSTEM, &nr);
++        m.nas.reply(nas::msg::GET_SYSTEM_INFO, ok(&[]));
++        r.process(Svc::Nas);
++        assert!(r.on_rat(ril_core::aidl::RadioTechnology::Nr));
++        assert!(r.ims_registration(true));
++        assert!(r.start_ims(3, true));
++    }
++
+     #[test]
+     fn ims_expires_on_fallback_even_with_a_connected_pdn() {
+         let (m, _d, mut r) = active_ims();
+diff --git a/daemons/radio-hal/src/testutil.rs b/daemons/radio-hal/src/testutil.rs
+index 85cb442..89a994d 100644
+--- a/daemons/radio-hal/src/testutil.rs
++++ b/daemons/radio-hal/src/testutil.rs
+@@ -474,6 +474,7 @@ impl DataSim {
+             qos::msg::BIND_MUX_DATA_PORT,
+             qos::msg::SET_IP_FAMILY,
+             qos::msg::EVENT_REPORT,
++            qos::msg::REGISTER_FLOW_STATUS,
+         ] {
+             qos_svc.reply(id, ok(&[]));
+         }

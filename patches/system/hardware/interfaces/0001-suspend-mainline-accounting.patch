@@ -1,0 +1,105 @@
+suspend: use mainline wake IRQ and clock deltas without Android wakeup nodes
+
+With no last_suspend_time, measure the blocking state write. BOOTTIME
+includes sleep and MONOTONIC excludes it. Sample BOOTTIME inside the
+MONOTONIC window so clock read overhead cannot look like short sleep.
+
+Only use the primary wake IRQ after a successful suspend. There may be
+no IRQ, and mainline does not provide a driver name with the number.
+
+--- a/suspend/aidl/default/SystemSuspend.cpp
++++ b/suspend/aidl/default/SystemSuspend.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include <aidl/android/system/suspend/ISystemSuspend.h>
+ #include <aidl/android/system/suspend/IWakeLock.h>
++#include <android-base/chrono_utils.h>
+ #include <android-base/file.h>
+ #include <android-base/logging.h>
+ #include <android-base/parseint.h>
+@@ -94,7 +95,18 @@
+     return string{buf, static_cast<size_t>(n)};
+ }
+ 
+-static std::vector<std::string> readWakeupReasons(int fd) {
++static std::vector<std::string> readWakeupReasons(int fd, bool success) {
++    if (fd < 0) {
++        std::string irq;
++        if (success && base::ReadFileToString("/sys/power/pm_wakeup_irq", &irq)) {
++            unsigned int number;
++            if (ParseUint(base::Trim(irq), &number) && number != 0) {
++                return {std::to_string(number)};
++            }
++        }
++        return {kUnknownWakeup};
++    }
++
+     std::vector<std::string> wakeupReasons;
+     std::string reasonlines;
+ 
+@@ -393,6 +405,7 @@
+             }
+ 
+             bool success;
++            SuspendTime suspendTime{};
+             {
+                 auto tokensLock = std::lock_guard(mAutosuspendClientTokensLock);
+                 checkAutosuspendClientsLivenessLocked();
+@@ -418,7 +431,16 @@
+                     PLOG(VERBOSE) << "error writing to /sys/power/wakeup_count";
+                     continue;
+                 }
+-                success = WriteStringToFd(kSleepState, mStateFd);
++                if (mSuspendTimeFd >= 0) {
++                    success = WriteStringToFd(kSleepState, mStateFd);
++                } else {
++                    const auto start = std::chrono::steady_clock::now();
++                    const auto boot = base::boot_clock::now();
++                    success = WriteStringToFd(kSleepState, mStateFd);
++                    const auto elapsed = base::boot_clock::now() - boot;
++                    const auto awake = std::chrono::steady_clock::now() - start;
++                    suspendTime = {awake, std::max(0ns, elapsed - awake)};
++                }
+                 shouldSleep = true;
+ 
+                 autosuspendLock.unlock();
+@@ -428,11 +450,12 @@
+                 PLOG(VERBOSE) << "error writing to /sys/power/state";
+             }
+ 
+-            struct SuspendTime suspendTime = readSuspendTime(mSuspendTimeFd);
++            if (mSuspendTimeFd >= 0) suspendTime = readSuspendTime(mSuspendTimeFd);
+             updateSleepTime(success, suspendTime);
+ 
+-            std::vector<std::string> wakeupReasons = readWakeupReasons(mWakeupReasonsFd);
+-            if (wakeupReasons == std::vector<std::string>({kUnknownWakeup})) {
++            auto wakeupReasons = readWakeupReasons(mWakeupReasonsFd, success);
++            if (mWakeupReasonsFd >= 0 &&
++                wakeupReasons == std::vector<std::string>({kUnknownWakeup})) {
+                 LOG(INFO) << "Unknown/empty wakeup reason. Re-opening wakeup_reason file.";
+ 
+                 mWakeupReasonsFd = reopenFileUsingFd(mWakeupReasonsFd.get(), O_CLOEXEC | O_RDONLY);
+--- a/suspend/aidl/default/main.cpp
++++ b/suspend/aidl/default/main.cpp
+@@ -52,7 +52,6 @@
+ static constexpr char kSysPowerSuspendStats[] = "/sys/power/suspend_stats";
+ static constexpr char kSysPowerWakeupCount[] = "/sys/power/wakeup_count";
+ static constexpr char kSysPowerState[] = "/sys/power/state";
+-// TODO(b/120445600): Use upstream mechanism for wakeup reasons once available
+ static constexpr char kSysKernelWakeupReasons[] = "/sys/kernel/wakeup_reasons/last_resume_reason";
+ static constexpr char kSysKernelSuspendTime[] = "/sys/kernel/wakeup_reasons/last_suspend_time";
+ 
+@@ -86,11 +85,11 @@
+     }
+     unique_fd wakeupReasonsFd{
+         TEMP_FAILURE_RETRY(open(kSysKernelWakeupReasons, O_CLOEXEC | O_RDONLY))};
+-    if (wakeupReasonsFd < 0) {
++    if (wakeupReasonsFd < 0 && errno != ENOENT) {
+         PLOG(ERROR) << "SystemSuspend: Error opening " << kSysKernelWakeupReasons;
+     }
+     unique_fd suspendTimeFd{TEMP_FAILURE_RETRY(open(kSysKernelSuspendTime, O_CLOEXEC | O_RDONLY))};
+-    if (suspendTimeFd < 0) {
++    if (suspendTimeFd < 0 && errno != ENOENT) {
+         PLOG(ERROR) << "SystemSuspend: Error opening " << kSysKernelSuspendTime;
+     }
+ 

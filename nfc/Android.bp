@@ -1,0 +1,14 @@
+cc_binary {
+    name: "android.hardware.nfc-service.bronco",
+    vendor: true,
+    relative_install_path: "hw",
+    srcs: [
+        "main.cpp",
+        "Nfc.cpp",
+    ],
+    cflags: ["-Wall", "-Wextra", "-Werror", "-Wthread-safety"],
+    shared_libs: ["libbase", "libbinder_ndk", "liblog"],
+    static_libs: ["android.hardware.nfc-V2-ndk"],
+    init_rc: ["nfc-bronco.rc"],
+    vintf_fragments: ["android.hardware.nfc.bronco.xml"],
+}

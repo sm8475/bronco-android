@@ -1,0 +1,8 @@
+# Measures the speakers on the first start and stores the values for the audio service.
+type speaker_calibration, domain;
+type speaker_calibration_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(speaker_calibration)
+allow speaker_calibration audio_device:dir r_dir_perms;
+allow speaker_calibration audio_device:chr_file rw_file_perms;
+allow speaker_calibration vendor_audio_data_file:dir rw_dir_perms;
+allow speaker_calibration vendor_audio_data_file:file create_file_perms;

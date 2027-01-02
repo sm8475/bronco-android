@@ -1,0 +1,9 @@
+# Gives Wi-Fi and Bluetooth their addresses.
+bronco_script(bronco_radio)
+allow bronco_radio self:capability net_admin;
+allow bronco_radio self:udp_socket create_socket_perms;
+allowxperm bronco_radio self:udp_socket ioctl { SIOCSIFHWADDR SIOCGIFHWADDR SIOCGIFINDEX };
+allow bronco_radio self:netlink_route_socket { create_socket_perms_no_ioctl nlmsg_read nlmsg_write };
+allow bronco_radio self:bluetooth_socket create_socket_perms_no_ioctl;
+allow bronco_radio sysfs_net:dir r_dir_perms;
+set_prop(bronco_radio, vendor_bronco_prop)

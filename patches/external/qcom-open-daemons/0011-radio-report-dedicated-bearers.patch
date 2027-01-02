@@ -1,0 +1,764 @@
+Subject: [PATCH] radio-hal: report dedicated bearers to Android
+
+The IMS stack waits for the voice bearer before it lets a VoLTE call ring.
+Android never heard of it, so each call ended after eight seconds.
+---
+diff --git a/crates/qmi/src/lib.rs b/crates/qmi/src/lib.rs
+index bff8bea..bb26d00 100644
+--- a/crates/qmi/src/lib.rs
++++ b/crates/qmi/src/lib.rs
+@@ -72,6 +72,7 @@ pub mod dms;
+ pub mod dpm;
+ pub mod loc;
+ pub mod nas;
++pub mod qos;
+ pub mod uim;
+ pub mod voice;
+ pub mod wda;
+diff --git b/crates/qmi/src/qos.rs b/crates/qmi/src/qos.rs
+new file mode 100644
+index 0000000..57f2be4
+--- /dev/null
++++ b/crates/qmi/src/qos.rs
+@@ -0,0 +1,309 @@
++// SPDX-License-Identifier: Apache-2.0
++
++//! QMI QOS (Quality of Service, 0x04): the dedicated bearers ("flows") the
++//! network adds to a data connection, such as the one for a call's voice.
++//!
++//! Bind Mux Data Port is from libqmi's `data/qmi-service-qos.json`. Set IP
++//! Family, Event Report and its TLVs are named after what an SM8475 modem
++//! reported while a VoLTE call was set up and ended.
++
++use crate::service::typed_client;
++use crate::tlv::TlvIter;
++use crate::wds::Endpoint;
++use crate::{Error, Message, TlvWriter, Transport};
++use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
++use std::time::Duration;
++
++/// Message ids.
++pub mod msg {
++    pub const EVENT_REPORT: u16 = 0x0001;
++    pub const SET_IP_FAMILY: u16 = 0x002a;
++    pub const BIND_MUX_DATA_PORT: u16 = 0x002b;
++}
++
++/// [`Flow::state`].
++pub mod flow_state {
++    pub const ACTIVATED: u8 = 1;
++    pub const MODIFIED: u8 = 2;
++    pub const DELETED: u8 = 3;
++}
++
++/// Bits per second.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub struct Rate {
++    pub max: u32,
++    pub guaranteed: u32,
++}
++
++/// Which packets of one direction belong to the flow. What is `None` is
++/// not filtered on.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub struct Filter {
++    /// Address and prefix length.
++    pub source: Option<(IpAddr, u8)>,
++    pub destination: Option<(IpAddr, u8)>,
++    /// First and last port.
++    pub source_port: Option<(u16, u16)>,
++    pub destination_port: Option<(u16, u16)>,
++    /// IP protocol number.
++    pub protocol: Option<u8>,
++    pub precedence: Option<u16>,
++}
++
++/// One flow of an Event Report.
++#[derive(Debug, Clone, PartialEq, Eq, Default)]
++pub struct Flow {
++    /// 0: the connection's default bearer.
++    pub id: u32,
++    /// [`flow_state`].
++    pub state: u8,
++    pub qci: Option<u8>,
++    pub uplink: Option<Rate>,
++    pub downlink: Option<Rate>,
++    pub uplink_filters: Vec<Filter>,
++    pub downlink_filters: Vec<Filter>,
++}
++
++fn array<const N: usize>(v: &[u8]) -> Option<[u8; N]> {
++    v.get(..N)?.try_into().ok()
++}
++
++fn u16_at(v: &[u8], at: usize) -> Option<u16> {
++    array(v.get(at..)?).map(u16::from_le_bytes)
++}
++
++fn u32_at(v: &[u8], at: usize) -> Option<u32> {
++    array(v.get(at..)?).map(u32::from_le_bytes)
++}
++
++/// First port and how many follow it.
++fn ports(v: &[u8]) -> Option<(u16, u16)> {
++    let first = u16_at(v, 0)?;
++    Some((first, first.saturating_add(u16_at(v, 2)?)))
++}
++
++fn ipv4(v: &[u8]) -> Option<(IpAddr, u8)> {
++    let mask = u32::from_be_bytes(array(v.get(4..)?)?);
++    Some((
++        Ipv4Addr::from(array::<4>(v)?).into(),
++        mask.leading_ones() as u8,
++    ))
++}
++
++fn ipv6(v: &[u8]) -> Option<(IpAddr, u8)> {
++    Some((Ipv6Addr::from(array::<16>(v)?).into(), *v.get(16)?))
++}
++
++/// The rate and QCI of one direction.
++fn granted(v: &[u8]) -> (Option<Rate>, Option<u8>) {
++    let spec = TlvIter::new(v).find(|(t, _)| *t == 0x10).map_or(&[][..], |(_, s)| s);
++    let field = |id| TlvIter::new(spec).find(|(t, _)| *t == id).map(|(_, v)| v);
++    let rate = field(0x12).and_then(|r| {
++        Some(Rate {
++            max: u32_at(r, 0)?,
++            guaranteed: u32_at(r, 4)?,
++        })
++    });
++    (rate, field(0x1f).and_then(|q| q.first().copied()))
++}
++
++fn filters(v: &[u8]) -> Vec<Filter> {
++    TlvIter::new(v)
++        .filter(|(t, _)| *t == 0x10)
++        .map(|(_, spec)| {
++            let mut f = Filter::default();
++            for (t, v) in TlvIter::new(spec) {
++                match t {
++                    0x12 => f.source = ipv4(v),
++                    0x13 => f.destination = ipv4(v),
++                    0x14 => f.protocol = v.first().copied(),
++                    0x16 => f.source = ipv6(v),
++                    0x17 => f.destination = ipv6(v),
++                    0x1d => f.source_port = ports(v),
++                    0x1e => f.destination_port = ports(v),
++                    0x22 => f.precedence = u16_at(v, 0),
++                    _ => {}
++                }
++            }
++            f
++        })
++        .collect()
++}
++
++/// The flows of an Event Report indication, in order.
++pub fn parse_event_report(m: &Message) -> Vec<Flow> {
++    let mut flows = Vec::new();
++    for (_, report) in m.tlvs().filter(|(t, _)| *t == 0x10) {
++        let mut flow = None;
++        for (t, v) in TlvIter::new(report) {
++            if t == 0x10 {
++                // Flow id, whether it is new, its state.
++                flow = u32_at(v, 0).zip(v.get(5)).map(|(id, &state)| Flow {
++                    id,
++                    state,
++                    ..Default::default()
++                });
++                continue;
++            }
++            let Some(f) = flow.as_mut() else { continue };
++            match t {
++                0x11 | 0x12 => {
++                    let (rate, qci) = granted(v);
++                    f.qci = f.qci.or(qci);
++                    if t == 0x11 {
++                        f.uplink = rate;
++                    } else {
++                        f.downlink = rate;
++                    }
++                }
++                0x13 => f.uplink_filters = filters(v),
++                0x14 => f.downlink_filters = filters(v),
++                _ => {}
++            }
++        }
++        flows.extend(flow);
++    }
++    flows
++}
++
++typed_client!(
++    /// QOS client.
++    Qos,
++    crate::service::QOS
++);
++
++impl<T: Transport> Qos<T> {
++    /// Asks for the flows of `family` on the data connection `mux_id`, as
++    /// Event Report indications.
++    pub fn watch(
++        &mut self,
++        ep: Endpoint,
++        mux_id: u8,
++        family: u8,
++        timeout: Duration,
++    ) -> Result<(), Error> {
++        let fixed = "small fixed-size TLVs";
++        let bind = TlvWriter::new().put(0x10, &ep).put(0x11, &mux_id).finish().expect(fixed);
++        self.client.call(msg::BIND_MUX_DATA_PORT, &bind, timeout)?;
++        let family = TlvWriter::new().put(0x01, &family).finish().expect(fixed);
++        self.client.call(msg::SET_IP_FAMILY, &family, timeout)?;
++        let on = TlvWriter::new().put(0x10, &1u8).finish().expect(fixed);
++        self.client.call(msg::EVENT_REPORT, &on, timeout)?;
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::service::testutil::*;
++    use crate::wds::{endpoint_type, ip_family};
++    use crate::{Client, MessageType};
++
++    fn tlv(t: u8, v: &[u8]) -> Vec<u8> {
++        let mut o = vec![t, v.len() as u8, (v.len() >> 8) as u8];
++        o.extend_from_slice(v);
++        o
++    }
++
++    fn report(fields: &[Vec<u8>]) -> Message {
++        let m = tlv(0x10, &fields.concat());
++        Message::new(MessageType::Indication, 0, msg::EVENT_REPORT, m).unwrap()
++    }
++
++    #[test]
++    fn watch() {
++        let mock = service(vec![
++            (msg::BIND_MUX_DATA_PORT, vec![], vec![]),
++            (msg::SET_IP_FAMILY, vec![], vec![]),
++            (msg::EVENT_REPORT, vec![], vec![]),
++        ]);
++        let ep = Endpoint {
++            ep_type: endpoint_type::EMBEDDED,
++            iface: 1,
++        };
++        let mut q = Qos::new(Client::new(&mock, SERVER));
++        q.watch(ep, 2, ip_family::IPV6, T).unwrap();
++        let bind = vec![0x10, 8, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0x11, 1, 0, 2];
++        assert_eq!(sent_payload(&mock, 0), (0x002b, bind));
++        assert_eq!(sent_payload(&mock, 1), (0x002a, vec![1, 1, 0, 6]));
++        assert_eq!(sent_payload(&mock, 2), (0x0001, vec![0x10, 1, 0, 1]));
++    }
++
++    /// The layout of a VoLTE call's report, with an example address.
++    #[test]
++    fn voice_flow() {
++        let addr: Ipv6Addr = "2001:db8::5".parse().unwrap();
++        let mut a = addr.octets().to_vec();
++        a.push(128);
++        let (local, remote) = ([0x72, 0xc3, 0, 0], [0xf4, 0x76, 0, 0]);
++        let side = |addr_id, source: &[u8], destination: &[u8]| {
++            let f = [
++                tlv(0x23, &[3, 1]),
++                tlv(0x22, &[0x25, 0]),
++                tlv(0x1e, destination),
++                tlv(0x1d, source),
++                tlv(0x14, &[0x11]),
++                tlv(addr_id, &a),
++                tlv(0x11, &[6]),
++            ];
++            tlv(0x10, &f.concat())
++        };
++        let rate = [0x20, 0xcb, 0, 0, 0x20, 0xcb, 0, 0];
++        let spec = tlv(0x10, &[tlv(0x12, &rate), tlv(0x1f, &[1])].concat());
++        let m = report(&[
++            tlv(0x10, &[0xf5, 1, 0, 0, 1, 1]),
++            tlv(0x14, &side(0x16, &remote, &local)),
++            tlv(0x13, &side(0x17, &local, &remote)),
++            tlv(0x12, &spec),
++            tlv(0x11, &spec),
++            tlv(0x15, &[1]),
++            tlv(0x16, &[0x5a]),
++        ]);
++        let rate = Some(Rate {
++            max: 52000,
++            guaranteed: 52000,
++        });
++        let media = Some((IpAddr::from(addr), 128));
++        let (here, there) = (Some((50034, 50034)), Some((30452, 30452)));
++        let common = Filter {
++            protocol: Some(17),
++            precedence: Some(37),
++            ..Default::default()
++        };
++        let want = Flow {
++            id: 501,
++            state: flow_state::ACTIVATED,
++            qci: Some(1),
++            uplink: rate,
++            downlink: rate,
++            uplink_filters: vec![Filter {
++                destination: media,
++                source_port: here,
++                destination_port: there,
++                ..common
++            }],
++            downlink_filters: vec![Filter {
++                source: media,
++                source_port: there,
++                destination_port: here,
++                ..common
++            }],
++        };
++        assert_eq!(parse_event_report(&m), vec![want]);
++    }
++
++    #[test]
++    fn end_of_flow_and_short_reports() {
++        let m = report(&[tlv(0x10, &[0xf5, 1, 0, 0, 0, flow_state::DELETED])]);
++        let want = Flow {
++            id: 501,
++            state: flow_state::DELETED,
++            ..Default::default()
++        };
++        assert_eq!(parse_event_report(&m), vec![want]);
++        assert_eq!(parse_event_report(&report(&[tlv(0x10, &[1, 0, 0])])), vec![]);
++        let m = report(&[tlv(0x10, &[1, 0, 0, 0, 1, 1]), tlv(0x12, &tlv(0x10, &[0x12, 9]))]);
++        assert_eq!(parse_event_report(&m)[0].downlink, None);
++    }
++}
+diff --git a/crates/ril-core/src/data.rs b/crates/ril-core/src/data.rs
+index d43d456..f1218e7 100644
+--- a/crates/ril-core/src/data.rs
++++ b/crates/ril-core/src/data.rs
+@@ -14,6 +14,7 @@
+ //! Privacy: the profile's user name and password are [`Sensitive`]; IP
+ //! addresses are plain strings and are logged at debug level only.
+ 
++use qmi::qos::Flow;
+ use qmi::wds::{self, ip_family, CurrentSettings};
+ use qmi::Sensitive;
+ use std::net::{IpAddr, Ipv4Addr};
+@@ -259,7 +260,7 @@ pub fn plan(p: &DataProfile, roaming: bool) -> Result<CallPlan, i32> {
+ }
+ 
+ /// `SetupDataCallResult`: the fields this HAL fills; the rest keep the
+-/// AIDL defaults (no QoS, no slice, no traffic descriptors, legacy
++/// AIDL defaults (no default QoS, no slice, no traffic descriptors, legacy
+ /// handover failure mode).
+ #[derive(Debug, Clone, PartialEq, Eq, Default)]
+ pub struct DataCallResult {
+@@ -280,6 +281,8 @@ pub struct DataCallResult {
+     pub pcscf: Vec<String>,
+     pub mtu_v4: i32,
+     pub mtu_v6: i32,
++    /// The dedicated bearers.
++    pub flows: Vec<Flow>,
+ }
+ 
+ impl DataCallResult {
+@@ -539,6 +542,7 @@ mod tests {
+                 pcscf: vec![],
+                 mtu_v4: 1430,
+                 mtu_v6: 1280,
++                flows: Vec::new(),
+             }
+         );
+         let r = call_result(2, "rmnet_data1", &[(6, &s6)], &p);
+diff --git a/daemons/radio-hal/src/data.rs b/daemons/radio-hal/src/data.rs
+index 8fad2de..bc87c12 100644
+--- a/daemons/radio-hal/src/data.rs
++++ b/daemons/radio-hal/src/data.rs
+@@ -35,7 +35,7 @@
+ 
+ use crate::rmnet::{LinkSpec, Links};
+ use qmi::wds::{self, CurrentSettings, Endpoint, StartNetwork, StartResult};
+-use qmi::{dpm, wda, Transport};
++use qmi::{dpm, qos, wda, Transport};
+ use ril_core::data::{self, cause, CallPlan, DataCallResult, DataProfile};
+ use std::fmt;
+ use std::io;
+@@ -104,6 +104,7 @@ pub trait DataPlatform<T: Transport>: Send {
+     /// Sets a property; false if that failed.
+     fn set_prop(&mut self, name: &str, value: &str) -> bool;
+     fn wds(&mut self) -> Result<wds::Wds<T>, qmi::Error>;
++    fn qos(&mut self) -> Result<qos::Qos<T>, qmi::Error>;
+     fn wda(&mut self) -> Result<wda::Wda<T>, qmi::Error>;
+     fn dpm(&mut self) -> Result<dpm::Dpm<T>, qmi::Error>;
+     fn links(&mut self) -> &mut dyn Links;
+@@ -298,12 +299,52 @@ pub struct Leg<T: Transport> {
+     pub wds: wds::Wds<T>,
+     pub handle: u32,
+     pub settings: CurrentSettings,
++    /// Reports `flows`; only on an IMS call.
++    pub qos: Option<qos::Qos<T>>,
++    /// The dedicated bearers that are up.
++    pub flows: Vec<qos::Flow>,
+ }
+ 
+ impl<T: Transport> Leg<T> {
+     fn address(&self) -> Option<(IpAddr, u8)> {
+         data::leg_address(self.family, &self.settings)
+     }
++
++    /// Reads what arrived on the QOS socket, without waiting; true if
++    /// `flows` changed.
++    pub fn read_flows(&mut self) -> bool {
++        let Some(q) = self.qos.as_mut() else {
++            return false;
++        };
++        let c = q.client();
++        while matches!(c.process(Some(Duration::ZERO)), Ok(true)) {}
++        let before = self.flows.clone();
++        while let Ok(Some(m)) = c.next_indication(Some(Duration::ZERO)) {
++            if m.msg_id() != qos::msg::EVENT_REPORT {
++                continue;
++            }
++            for f in qos::parse_event_report(&m) {
++                match f.state {
++                    qos::flow_state::ACTIVATED | qos::flow_state::MODIFIED => {
++                        info!("dedicated bearer {} up, QCI {:?}", f.id, f.qci);
++                        self.flows.retain(|o| o.id != f.id);
++                        self.flows.push(f);
++                    }
++                    qos::flow_state::DELETED => {
++                        info!("dedicated bearer {} gone", f.id);
++                        self.flows.retain(|o| o.id != f.id);
++                    }
++                    // Whether the flow may send right now.
++                    _ => {}
++                }
++            }
++        }
++        if c.is_gone() {
++            self.qos = None;
++            self.flows.clear();
++        }
++        self.flows != before
++    }
+ }
+ 
+ /// An active call.
+@@ -334,6 +375,7 @@ impl<T: Transport> Call<T> {
+                 *m = link;
+             }
+         }
++        r.flows = self.legs.iter().flat_map(|l| l.flows.clone()).collect();
+         self.result = r;
+     }
+ 
+@@ -717,11 +759,25 @@ impl<T: Transport> DataSetup<T> {
+             settings.pcscf_v4.len() + settings.pcscf_v6.len()
+         );
+         debug!("data mux {} IPv{family}: {settings:?}", self.mux);
++        let qos = if self.profile.ims {
++            let q = lock(&self.platform).qos().and_then(|mut q| {
++                q.watch(self.config.ep, self.mux, family, TIMEOUT)?;
++                Ok(q)
++            });
++            q.inspect_err(|e| {
++                warn!("data mux {} IPv{family}: no dedicated bearer reports: {e}", self.mux)
++            })
++            .ok()
++        } else {
++            None
++        };
+         Ok(Leg {
+             family,
+             wds: w,
+             handle,
+             settings,
++            qos,
++            flows: Vec::new(),
+         })
+     }
+ }
+diff --git a/daemons/radio-hal/src/hal/convert.rs b/daemons/radio-hal/src/hal/convert.rs
+index 92b98cf..734350d 100644
+--- a/daemons/radio-hal/src/hal/convert.rs
++++ b/daemons/radio-hal/src/hal/convert.rs
+@@ -10,11 +10,13 @@
+ 
+ use super::{base, cfg, data, mdm, msg, net, sim, voice};
+ use crate::radio::SlotStatus;
++use qmi::qos::{Filter, Flow, Rate};
+ use ril_core::aidl as m;
+ use ril_core::aidl::VALUE_UNAVAILABLE as U;
+ use ril_core::data as d;
+ use ril_core::sms;
+ use ril_core::voice as calls;
++use std::net::IpAddr;
+ 
+ pub fn radio_state(s: m::RadioState) -> mdm::RadioState::RadioState {
+     mdm::RadioState::RadioState(s as i32)
+@@ -374,6 +376,60 @@ pub fn data_profile(p: &data::DataProfileInfo::DataProfileInfo) -> d::DataProfil
+     }
+ }
+ 
++fn qos_session(f: &Flow) -> data::QosSession::QosSession {
++    let kbps = |r: Option<Rate>| {
++        let r = r.unwrap_or_default();
++        data::QosBandwidth::QosBandwidth {
++            r#maxBitrateKbps: (r.max / 1000) as i32,
++            r#guaranteedBitrateKbps: (r.guaranteed / 1000) as i32,
++        }
++    };
++    let address = |a: Option<(IpAddr, u8)>| -> Vec<String> {
++        a.map(|(a, len)| format!("{a}/{len}")).into_iter().collect()
++    };
++    let ports = |p: Option<(u16, u16)>| {
++        p.map(|(start, end)| data::PortRange::PortRange {
++            r#start: start.into(),
++            r#end: end.into(),
++        })
++    };
++    let filter = |f: &Filter, uplink: bool| {
++        let source = (address(f.source), ports(f.source_port));
++        let destination = (address(f.destination), ports(f.destination_port));
++        let (local, remote, direction) = if uplink {
++            (source, destination, data::QosFilter::DIRECTION_UPLINK)
++        } else {
++            (destination, source, data::QosFilter::DIRECTION_DOWNLINK)
++        };
++        data::QosFilter::QosFilter {
++            r#localAddresses: local.0,
++            r#remoteAddresses: remote.0,
++            r#localPort: local.1,
++            r#remotePort: remote.1,
++            r#protocol: f.protocol.map_or(data::QosFilter::PROTOCOL_UNSPECIFIED, |p| p as i8),
++            r#tos: data::QosFilterTypeOfService::QosFilterTypeOfService::Noinit(true),
++            r#flowLabel: data::QosFilterIpv6FlowLabel::QosFilterIpv6FlowLabel::Noinit(true),
++            r#spi: data::QosFilterIpsecSpi::QosFilterIpsecSpi::Noinit(true),
++            r#direction: direction,
++            r#precedence: f.precedence.map_or(-1, i32::from),
++        }
++    };
++    data::QosSession::QosSession {
++        r#qosSessionId: f.id as i32,
++        r#qos: data::Qos::Qos::Eps(data::EpsQos::EpsQos {
++            r#qci: f.qci.unwrap_or(0).into(),
++            r#downlink: kbps(f.downlink),
++            r#uplink: kbps(f.uplink),
++        }),
++        r#qosFilters: f
++            .uplink_filters
++            .iter()
++            .map(|x| filter(x, true))
++            .chain(f.downlink_filters.iter().map(|x| filter(x, false)))
++            .collect(),
++    }
++}
++
+ pub fn data_call_result(r: &d::DataCallResult) -> data::SetupDataCallResult::SetupDataCallResult {
+     data::SetupDataCallResult::SetupDataCallResult {
+         r#cause: data::DataCallFailCause::DataCallFailCause(r.cause),
+@@ -397,6 +453,7 @@ pub fn data_call_result(r: &d::DataCallResult) -> data::SetupDataCallResult::Set
+         r#pcscf: r.pcscf.clone(),
+         r#mtuV4: r.mtu_v4,
+         r#mtuV6: r.mtu_v6,
++        r#qosSessions: r.flows.iter().map(qos_session).collect(),
+         ..Default::default()
+     }
+ }
+diff --git a/daemons/radio-hal/src/radio.rs b/daemons/radio-hal/src/radio.rs
+index e465b3f..5529b19 100644
+--- a/daemons/radio-hal/src/radio.rs
++++ b/daemons/radio-hal/src/radio.rs
+@@ -3022,7 +3022,12 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
+     /// [`Radio::retry_card`] or of [`Radio::send_cell_info`].
+     pub fn data_watch(&self) -> (usize, u64, Option<Instant>) {
+         (
+-            self.data.calls.iter().map(|c| c.legs.len()).sum(),
++            self.data
++                .calls
++                .iter()
++                .flat_map(|c| &c.legs)
++                .map(|l| 1 + usize::from(l.qos.is_some()))
++                .sum(),
+             self.data.epoch(),
+             self.card_retry_due().into_iter().chain(self.cell_info_due()).min(),
+         )
+@@ -3069,27 +3074,34 @@ impl<T: Transport, C: Callbacks> Radio<T, C> {
+         self.data.calls.iter().map(|c| c.result.clone()).collect()
+     }
+ 
+-    /// Runs `f` on each data call's WDS clients (the service loop polls
+-    /// their sockets for Packet Service Status).
++    /// Runs `f` on each data call's WDS and QOS clients (the service loop
++    /// polls their sockets for indications).
+     pub fn data_clients<R>(&mut self, mut f: impl FnMut(&mut qmi::Client<T>) -> R) -> Vec<R> {
+         self.data
+             .calls
+             .iter_mut()
+             .flat_map(|c| c.legs.iter_mut())
+-            .map(|l| f(l.wds.client()))
++            .flat_map(|l| std::iter::once(l.wds.client()).chain(l.qos.as_mut().map(|q| q.client())))
++            .map(|c| f(c))
+             .collect()
+     }
+ 
+-    /// Reads the data calls' WDS sockets without waiting: a leg the
++    /// Reads the data calls' sockets without waiting: a leg the
+     /// network disconnected (or whose client went away) is dropped, a
+-    /// call with none left is ended, and Android gets the new list.
++    /// call with none left is ended, and Android gets the new list, also
++    /// when a dedicated bearer came or went.
+     pub fn process_data(&mut self) {
+         let mut changed = false;
+         let mut i = 0;
+         while i < self.data.calls.len() {
+             let call = &mut self.data.calls[i];
+             let before = call.addresses();
++            let flows = call.legs.iter_mut().fold(false, |c, l| l.read_flows() | c);
+             if drop_lost_legs(call).is_none() {
++                if flows {
++                    call.update_result();
++                    changed = true;
++                }
+                 i += 1;
+                 continue;
+             }
+@@ -5629,6 +5641,50 @@ mod data_tests {
+         assert_eq!(r.data.calls[0].result.pcscf, ["2001:db8::1"]);
+     }
+ 
++    #[test]
++    fn dedicated_bearer_reaches_android() {
++        let (m, d, mut r) = setup(true);
++        m.nas.indicate(nas::msg::SERVING_SYSTEM, &lte_home_tlvs());
++        r.process(Svc::Nas);
++        r.setup_data_call(&profile(protocol::IP));
++        assert!(d.qos_svc().sent_ids().is_empty(), "only IMS calls ask for it");
++        let mut p = profile(protocol::IP);
++        p.ims = true;
++        assert_eq!(r.setup_data_call(&p).0, error::NONE);
++        assert_eq!(r.data_clients(|_| ()).len(), 3);
++        let report = |id: u8, state: u8| {
++            d.qos_svc().indicate(
++                qmi::qos::msg::EVENT_REPORT,
++                &[0x10, 9, 0, 0x10, 6, 0, id, 0, 0, 0, 0, state],
++            )
++        };
++        let ids = |r: &Radio<MockT, Recorder>| -> Vec<u32> {
++            r.data_call_list()[1].flows.iter().map(|f| f.id).collect()
++        };
++        let told = |r: &Radio<MockT, Recorder>| {
++            let log = r.callbacks().log();
++            log.iter().filter(|c| matches!(c, Cb::DataCalls(_))).count()
++        };
++        let n = told(&r);
++        report(0, 6);
++        report(0, 5);
++        r.process_data();
++        assert_eq!(told(&r), n, "the default bearer's pauses are no news");
++        report(5, qmi::qos::flow_state::ACTIVATED);
++        r.process_data();
++        assert_eq!(ids(&r), [5]);
++        assert_eq!(told(&r), n + 1);
++        report(5, qmi::qos::flow_state::DELETED);
++        r.process_data();
++        assert!(ids(&r).is_empty());
++        assert_eq!(told(&r), n + 2);
++        let watch = r.data_watch();
++        d.qos_svc().gone();
++        r.process_data();
++        assert_ne!(r.data_watch(), watch, "the service loop must wake");
++        assert_eq!(r.data_call_list().len(), 2);
++    }
++
+     fn active_ims() -> (Modem, Rc<DataSim>, Radio<MockT, Recorder>) {
+         let (m, d, mut r) = setup(true);
+         assert!(!r.start_ims(1, false));
+diff --git a/daemons/radio-hal/src/service.rs b/daemons/radio-hal/src/service.rs
+index b7ddd63..732bb52 100644
+--- a/daemons/radio-hal/src/service.rs
++++ b/daemons/radio-hal/src/service.rs
+@@ -8,7 +8,7 @@
+ use crate::data::DataPlatform;
+ use crate::radio::{Callbacks, Clients, Radio, Svc, TIMEOUT};
+ use crate::rmnet::{Links, Rtnl};
+-use qmi::{dms, dpm, nas, uim, voice, wda, wds, wms};
++use qmi::{dms, dpm, nas, qos, uim, voice, wda, wds, wms};
+ use ril_core::data::{DataCallResult, DataProfile};
+ use std::io;
+ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+@@ -314,6 +314,10 @@ impl DataPlatform<qrtr::Socket> for SysData {
+         wds::Wds::connect(TIMEOUT)
+     }
+ 
++    fn qos(&mut self) -> Result<qos::Qos<qrtr::Socket>, qmi::Error> {
++        qos::Qos::connect(TIMEOUT)
++    }
++
+     fn wda(&mut self) -> Result<wda::Wda<qrtr::Socket>, qmi::Error> {
+         wda::Wda::connect(TIMEOUT)
+     }
+diff --git a/daemons/radio-hal/src/testutil.rs b/daemons/radio-hal/src/testutil.rs
+index 7fa102e..85cb442 100644
+--- a/daemons/radio-hal/src/testutil.rs
++++ b/daemons/radio-hal/src/testutil.rs
+@@ -8,7 +8,7 @@ use crate::data::DataPlatform;
+ use crate::radio::{Callbacks, ImsLoss, Clients, Radio, SlotStatus};
+ use crate::rmnet::{link_mtu, LinkSpec, Links};
+ use qmi::uim::{app_state, app_type, card_state, pin_state};
+-use qmi::{dms, dpm, nas, uim, voice, wda, wds, wms, Message, MessageType, Transport};
++use qmi::{dms, dpm, nas, qos, uim, voice, wda, wds, wms, Message, MessageType, Transport};
+ use qrtr::{Addr, CtrlPacket, PORT_CTRL};
+ use ril_core::aidl::{RadioState, RegStateResult, SignalStrength};
+ use ril_core::Config;
+@@ -430,6 +430,7 @@ pub struct DataSim {
+     pub wds: RefCell<Vec<Rc<MockSvc>>>,
+     pub wda: RefCell<Option<Rc<MockSvc>>>,
+     pub dpm: RefCell<Option<Rc<MockSvc>>>,
++    pub qos: RefCell<Option<Rc<MockSvc>>>,
+     /// The services DPM and WDA clients were made for, in order.
+     pub setup_order: RefCell<Vec<u32>>,
+     pub props: Arc<Mutex<HashMap<String, String>>>,
+@@ -468,6 +469,15 @@ impl DataSim {
+         let dpm_svc = MockSvc::new(0x31);
+         dpm_svc.reply(dpm::msg::OPEN_PORT, ok(&[]));
+         *d.dpm.borrow_mut() = Some(dpm_svc);
++        let qos_svc = MockSvc::new(0x32);
++        for id in [
++            qos::msg::BIND_MUX_DATA_PORT,
++            qos::msg::SET_IP_FAMILY,
++            qos::msg::EVENT_REPORT,
++        ] {
++            qos_svc.reply(id, ok(&[]));
++        }
++        *d.qos.borrow_mut() = Some(qos_svc);
+         DATA_SIM.with(|s| *s.borrow_mut() = Some(d.clone()));
+         d
+     }
+@@ -492,6 +502,10 @@ impl DataSim {
+         self.dpm.borrow().clone().unwrap()
+     }
+ 
++    pub fn qos_svc(&self) -> Rc<MockSvc> {
++        self.qos.borrow().clone().unwrap()
++    }
++
+     /// The platform for [`Radio::set_data_platform`].
+     pub fn platform(&self) -> Box<dyn DataPlatform<MockT>> {
+         Box::new(MockPlatform {
+@@ -600,6 +614,17 @@ impl DataPlatform<MockT> for MockPlatform {
+         )))
+     }
+ 
++    fn qos(&mut self) -> Result<qos::Qos<MockT>, qmi::Error> {
++        let d = DATA_SIM
++            .with(|s| s.borrow().clone())
++            .expect("DataSim::new first");
++        let svc = d.qos_svc();
++        Ok(qos::Qos::new(qmi::Client::new(
++            MockT(svc.clone()),
++            svc.addr,
++        )))
++    }
++
+     fn wda(&mut self) -> Result<wda::Wda<MockT>, qmi::Error> {
+         let d = DATA_SIM
+             .with(|s| s.borrow().clone())

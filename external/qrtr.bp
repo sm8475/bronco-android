@@ -1,0 +1,9 @@
+cc_library_static {
+    name: "libqrtr_bronco",
+    vendor: true,
+    srcs: ["lib/logging.c", "lib/qmi.c", "lib/qrtr.c"],
+    local_include_dirs: ["include", "lib"],
+    export_include_dirs: ["include", "lib"],
+    cflags: ["-Wno-error"],
+    shared_libs: ["liblog"],
+}

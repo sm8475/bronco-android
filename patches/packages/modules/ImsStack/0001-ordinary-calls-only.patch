@@ -1,0 +1,151 @@
+ImsStack: limit the bronco experiment to ordinary calls
+
+The QMI voice guard cannot inspect calls placed by the application processor.
+Keep emergency MMTEL out of both feature lists and refuse non-normal sessions.
+
+--- a/java/AndroidManifest.xml
++++ b/java/AndroidManifest.xml
+@@ -127,10 +127,6 @@
+             android:process="com.android.imsstack">
+             <meta-data android:name="android.telephony.ims.MMTEL_FEATURE"
+                 android:value="true"/>
+-            <meta-data android:name="android.telephony.ims.EMERGENCY_MMTEL_FEATURE"
+-                android:value="true"/>
+-            <meta-data android:name="android.telephony.ims.RCS_FEATURE"
+-                android:value="true"/>
+             <intent-filter>
+                 <action android:name="android.telephony.ims.ImsService"/>
+             </intent-filter>
+--- a/java/src/com/android/imsstack/core/agents/ImsRadioAgent.java
++++ b/java/src/com/android/imsstack/core/agents/ImsRadioAgent.java
+@@ -30,7 +30,6 @@
+ import android.telephony.ims.feature.MmTelFeature;
+ 
+ import com.android.imsstack.base.AppContext;
+-import com.android.imsstack.base.ImsPrivateProperties;
+ import com.android.imsstack.base.MSimUtils;
+ import com.android.imsstack.base.TelephonyManagerProxy;
+ import com.android.imsstack.core.agents.dcm.DcFactory;
+@@ -117,8 +116,8 @@
+             mImsSccsListener.register();
+         }
+ 
+-        mSimulatedImsHalEnabled = ImsPrivateProperties.Persistent.getBoolean(
+-                ImsPrivateProperties.Persistent.KEY_TEST_SIMULATED_IMS_HAL, false, mSlotId);
++        // A persisted debug setting must never grant radio admission.
++        mSimulatedImsHalEnabled = false;
+     }
+ 
+     @Override
+--- a/java/res/xml/test_config_menu.xml
++++ b/java/res/xml/test_config_menu.xml
+@@ -36,11 +36,6 @@
+     </CheckBoxPreference>
+     <CheckBoxPreference android:title="Wi-Fi Test Enabled"
+         android:key="test_wifi_test_enabled"
+-        android:summaryOn="@string/label_enabled" android:summaryOff="@string/label_disabled"
+-        android:enabled="true" android:defaultValue="false">
+-    </CheckBoxPreference>
+-    <CheckBoxPreference android:title="Test Simulated IMS HAL"
+-        android:key="test_simulated_ims_hal"
+         android:summaryOn="@string/label_enabled" android:summaryOff="@string/label_disabled"
+         android:enabled="true" android:defaultValue="false">
+     </CheckBoxPreference>
+--- a/java/src/com/android/imsstack/imsservice/ImsService.java
++++ b/java/src/com/android/imsstack/imsservice/ImsService.java
+@@ -86,8 +86,6 @@
+ 
+         for (int i = 0; i < simCount; i++) {
+             fcBuilder.addFeature(i, ImsFeature.FEATURE_MMTEL);
+-            fcBuilder.addFeature(i, ImsFeature.FEATURE_EMERGENCY_MMTEL);
+-            fcBuilder.addFeature(i, ImsFeature.FEATURE_RCS);
+         }
+ 
+         return fcBuilder.build();
+--- a/java/src/com/android/imsstack/imsservice/mmtel/ImsCallUtils.java
++++ b/java/src/com/android/imsstack/imsservice/mmtel/ImsCallUtils.java
+@@ -766,6 +766,18 @@
+     public static boolean isCsSilentRedialRequired(ImsReasonInfo info) {
+         return info.getCode() == ImsReasonInfo.CODE_LOCAL_CALL_CS_RETRY_REQUIRED
+                 && info.getExtraCode() == ImsReasonInfo.EXTRA_CODE_CALL_RETRY_SILENT_REDIAL;
++    }
++
++    static boolean isOrdinaryCall(ImsCallProfile profile) {
++        return profile != null
++                && profile.getServiceType() == ImsCallProfile.SERVICE_TYPE_NORMAL
++                && !isEmergencyCall(profile)
++                && !profile.isEmergencyCallTesting()
++                && !profile.hasKnownUserIntentEmergency()
++                && profile.getEmergencyCallRouting() == EmergencyNumber.EMERGENCY_CALL_ROUTING_UNKNOWN
++                && profile.getEmergencyServiceCategories()
++                        == EmergencyNumber.EMERGENCY_SERVICE_CATEGORY_UNSPECIFIED
++                && profile.getEmergencyUrns() != null && profile.getEmergencyUrns().isEmpty();
+     }
+ 
+     public static boolean isEmergencyCall(ImsCallProfile profile) {
+--- a/java/src/com/android/imsstack/imsservice/mmtel/ImsCallSessionImpl.java
++++ b/java/src/com/android/imsstack/imsservice/mmtel/ImsCallSessionImpl.java
+@@ -351,8 +351,21 @@
+         // no-op
+     }
+ 
++    // The start request can carry a different profile from session creation.
++    private boolean rejectNonOrdinaryCall(ImsCallProfile profile) {
++        if (ImsCallUtils.isOrdinaryCall(profile) && ImsCallUtils.isOrdinaryCall(mCallProfile)
++                && (mCall == null || !mCall.isEmergencyCall())) {
++            return false;
++        }
++        notifyCallEnd(ImsCallUtils.createImsReasonInfo(ImsReasonInfo.CODE_CALL_BARRED));
++        return true;
++    }
++
+     @Override
+     public void start(String callee, ImsCallProfile profile) {
++        if (rejectNonOrdinaryCall(profile)) {
++            return;
++        }
+         if (mCall == null) {
+             // EXCEPTION_HANDLING: Call UI stuck
+             int code = ImsReasonInfo.CODE_LOCAL_SERVICE_UNAVAILABLE;
+@@ -429,6 +442,9 @@
+ 
+     @Override
+     public void startConference(String[] participants, ImsCallProfile profile) {
++        if (rejectNonOrdinaryCall(profile)) {
++            return;
++        }
+         if (mCall == null) {
+             // EXCEPTION_HANDLING: Call UI stuck
+             loge("startConference :: No native session");
+@@ -2021,6 +2037,9 @@
+     }
+ 
+     private void startInternal(String callee, ImsCallProfile profile) {
++        if (rejectNonOrdinaryCall(profile)) {
++            return;
++        }
+         if (mCall == null) {
+             return;
+         }
+--- a/java/src/com/android/imsstack/imsservice/mmtel/ImsMmTelService.java
++++ b/java/src/com/android/imsstack/imsservice/mmtel/ImsMmTelService.java
+@@ -212,6 +212,9 @@
+ 
+     @Override
+     public ImsCallProfile createCallProfile(int serviceType, int callType) {
++        if (serviceType != ImsCallProfile.SERVICE_TYPE_NORMAL) {
++            return null;
++        }
+         if (!isReady()) {
+             log("Service not ready - createCallProfile");
+             return null;
+@@ -224,6 +227,9 @@
+ 
+     @Override
+     public ImsCallSessionImplBase createCallSession(ImsCallProfile profile) {
++        if (!ImsCallUtils.isOrdinaryCall(profile)) {
++            return null;
++        }
+         if (!isReady()) {
+             log("Service not ready - createCallSession");
+             return null;

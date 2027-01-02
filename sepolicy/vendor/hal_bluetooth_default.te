@@ -1,0 +1,4 @@
+allow hal_bluetooth_default self:bluetooth_socket { create_socket_perms_no_ioctl };
+allow hal_bluetooth_default self:capability { net_admin net_raw };
+allow hal_bluetooth_default rfkill_device:chr_file rw_file_perms;
+r_dir_file(hal_bluetooth_default, sysfs_bluetooth_writable)

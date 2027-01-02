@@ -1,0 +1,8 @@
+cc_binary {
+    name: "tqftpserv",
+    vendor: true,
+    srcs: ["tqftpserv.c", "translate.c", "zstd-decompress.c"],
+    cflags: ["-DANDROID", "-DHAVE_ZSTD", "-Wno-error"],
+    static_libs: ["libqrtr_bronco", "libzstd"],
+    shared_libs: ["liblog"],
+}

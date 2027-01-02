@@ -1,0 +1,33 @@
+// Sensor processor client and touchscreen fingerprint press service.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "android.hardware.sensors-service.bronco",
+    init_rc: ["sensors-bronco.rc"],
+    vintf_fragments: ["android.hardware.sensors.bronco.xml"],
+    required: ["hexagonrpcd"],
+    relative_install_path: "hw",
+    vendor: true,
+    shared_libs: [
+        "libbinder_ndk",
+        "libcutils",
+        "liblog",
+        "libpower",
+        "libutils",
+    ],
+    static_libs: [
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "android.hardware.sensors-V3-ndk",
+        "libbase",
+        "libfmq",
+    ],
+    srcs: [
+        "main.cpp",
+        "Sensors.cpp",
+        "SscClient.cpp",
+    ],
+}

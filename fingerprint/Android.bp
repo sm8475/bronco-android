@@ -1,0 +1,29 @@
+cc_binary {
+    name: "android.hardware.biometrics.fingerprint-service.bronco",
+    vendor: true,
+    relative_install_path: "hw",
+    srcs: ["files.cpp", "fingerprint.cpp"],
+    cflags: ["-Wall", "-Wextra", "-Werror", "-Wthread-safety"],
+    cppflags: ["-fexceptions"],
+    // libRbsFlow.so, which this service opens, calls back into it.
+    ldflags: ["-Wl,--export-dynamic-symbol=getTemperatureFromHealthInfo"],
+    header_libs: ["libcutils_headers", "libhardware_headers", "libsystem_headers"],
+    shared_libs: ["libbinder_ndk", "libdl", "liblog"],
+    static_libs: [
+        "android.hardware.biometrics.common-V4-ndk",
+        "android.hardware.biometrics.fingerprint-V5-ndk",
+        "android.hardware.common-V2-ndk",
+        "android.hardware.keymaster-V4-ndk",
+    ],
+    required: ["egisfod64_folder", "libRbsFlow", "libets_teeclient_v3"],
+    init_rc: ["fingerprint-bronco.rc"],
+    vintf_fragments: ["android.hardware.biometrics.fingerprint.bronco.xml"],
+}
+
+// libets_teeclient_v3.so looks for the app of the secure world only there.
+install_symlink {
+    name: "egisfod64_folder",
+    vendor: true,
+    installed_location: "firmware_mnt/image",
+    symlink_target: "/vendor/firmware",
+}

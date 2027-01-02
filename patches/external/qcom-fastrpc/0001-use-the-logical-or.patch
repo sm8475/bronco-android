@@ -1,0 +1,22 @@
+Use the logical or for two booleans, as Android's compiler flags demand.
+
+--- a/src/fastrpc_apps_user.c
++++ b/src/fastrpc_apps_user.c
+@@ -3677,7 +3677,7 @@
+   fastrpc_trace = fastrpc_get_property_int(FASTRPC_DEBUG_TRACE, 0);
+   attrs |= hlist_lookup(domain)->adaptive_qos ? FASTRPC_MODE_ADAPTIVE_QOS : 0;
+   attrs |= hlist_lookup(domain)->unsigned_module ? FASTRPC_MODE_UNSIGNED_MODULE : 0;
+-  attrs |= (hlist_lookup(domain)->pd_dump | fastrpc_config_is_pddump_enabled())
++  attrs |= (hlist_lookup(domain)->pd_dump || fastrpc_config_is_pddump_enabled())
+                ? FASTRPC_MODE_ENABLE_PDDUMP
+                : 0;
+   attrs |= fastrpc_get_property_int(FASTRPC_DEBUG_PDDUMP, 0)
+@@ -4128,7 +4128,7 @@
+   }
+   if (hlist_lookup(domain)->adaptive_qos)
+     qos = true;
+-  if (hlist_lookup(domain)->pd_dump | fastrpc_config_is_pddump_enabled())
++  if (hlist_lookup(domain)->pd_dump || fastrpc_config_is_pddump_enabled())
+     configPDdump = true;
+   if (fastrpc_get_property_int(FASTRPC_DEBUG_PDDUMP, 0))
+     debugPDdump = true;

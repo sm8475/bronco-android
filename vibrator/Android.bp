@@ -1,0 +1,11 @@
+cc_binary {
+    name: "android.hardware.vibrator-service.bronco",
+    vendor: true,
+    relative_install_path: "hw",
+    srcs: ["main.cpp"],
+    cflags: ["-Wall", "-Wextra", "-Werror", "-Wthread-safety"],
+    shared_libs: ["libbase", "libbinder_ndk", "liblog"],
+    static_libs: ["android.hardware.vibrator-V4-ndk"],
+    init_rc: ["vibrator-bronco.rc"],
+    vintf_fragments: ["android.hardware.vibrator.bronco.xml"],
+}

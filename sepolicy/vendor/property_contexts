@@ -1,0 +1,11 @@
+vendor.bronco.                     u:object_r:vendor_bronco_prop:s0
+vendor.audio.card                  u:object_r:vendor_bronco_prop:s0 exact string
+vendor.radio.open.                 u:object_r:vendor_radio_open_prop:s0
+persist.vendor.radio.open.         u:object_r:vendor_radio_open_prop:s0
+vendor.sys.listeners.registered    u:object_r:vendor_tee_prop:s0 exact bool
+vendor.fingerprint.                 u:object_r:vendor_fingerprint_prop:s0
+persist.vendor.fingerprint.         u:object_r:vendor_fingerprint_prop:s0
+vendor.gatekeeper.disable_spu      u:object_r:vendor_tee_prop:s0 exact bool
+vendor.mesa.                       u:object_r:vendor_mesa_prop:s0
+vendor.hwc.                        u:object_r:vendor_mesa_prop:s0
+ro.vendor.v4l2_codec2.              u:object_r:vendor_video_codec_prop:s0

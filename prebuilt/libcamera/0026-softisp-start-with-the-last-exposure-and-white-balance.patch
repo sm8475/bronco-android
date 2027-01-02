@@ -1,0 +1,40 @@
+Subject: [PATCH] softisp: start with the last exposure and white balance
+
+Each start showed an orange picture, and a black one when the defaults reached the
+sensor.
+
+diff --git a/src/ipa/softisp/softisp.cpp b/src/ipa/softisp/softisp.cpp
+index 17b90fe..967a83d 100644
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
+@@ -266,12 +266,14 @@ int IPASoftIsp::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCo
+ 			return ret;
+ 	}
+ 
+-	if (resume) {
++	/*
++	 * The light is often still the same after a longer time as well, and any
++	 * light is closer to it than the defaults, which show as a blink.
++	 */
++	if (lastStats_) {
+ 		context_.activeState.awb = previous.awb;
+ 		context_.activeState.headroom = previous.headroom;
+ 
+-		/* The pictures of a photo are merged, so they get the same exposure. */
+-		constexpr unsigned int kHoldExposure = 8;
+ 		const auto &session = context_.configuration.agc;
+ 		auto &automatic = context_.activeState.agc.automatic;
+ 		automatic = previous.agc.automatic;
+@@ -281,7 +283,11 @@ int IPASoftIsp::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCo
+ 		automatic.gain = std::clamp(automatic.gain * previousConfiguration.sensitivity /
+ 						    context_.configuration.sensitivity,
+ 					    session.minAnalogueGain, session.maxAnalogueGain);
+-		context_.activeState.holdExposure = kHoldExposure;
++
++		/* The pictures of a photo are merged, so they get the same exposure. */
++		constexpr unsigned int kHoldExposure = 8;
++		if (resume)
++			context_.activeState.holdExposure = kHoldExposure;
+ 
+ 		/* From the first picture on, not some pictures later */
+ 		*startControls = ControlList(context_.sensorControls);

@@ -1,0 +1,34 @@
+Keep generic ramdisk device nodes in boot when there is no init_boot
+
+The standalone ramdisk is built with mkbootfs -n. Keep that list in
+target files for the generic boot ramdisk too. Record the device modes
+with fs_config so mkbootfs -f does not give them the root directory mode.
+
+--- a/core/Makefile
++++ b/core/Makefile
+@@ -7175,6 +7175,14 @@
+ ifdef BOARD_KERNEL_PAGESIZE
+ 	$(hide) echo "$(BOARD_KERNEL_PAGESIZE)" > $(zip_root)/INIT_BOOT/pagesize
+ endif # BOARD_KERNEL_PAGESIZE
++else ifeq ($(BOARD_USES_GENERIC_KERNEL_IMAGE),true)
++ifneq ($(BOARD_USES_RECOVERY_AS_BOOT),true)
++ifdef BUILDING_BOOT_IMAGE
++	$(hide) cp $(RAMDISK_NODE_LIST) $(zip_root)/META/ramdisk_node_list
++	$(hide) awk '$$1 == "nod" { print $$2 }' $(RAMDISK_NODE_LIST) | \
++	    $(HOST_OUT_EXECUTABLES)/fs_config -C -D $(TARGET_OUT) -R "" >> $(zip_root)/META/boot_filesystem_config.txt
++endif
++endif
+ endif # BUILDING_INIT_BOOT_IMAGE
+ ifdef HAS_ANY_EROFS_PARTITION
+ ifdef BOARD_EROFS_COMPRESS_HINTS
+--- a/tools/releasetools/add_img_to_target_files.py
++++ b/tools/releasetools/add_img_to_target_files.py
+@@ -988,7 +988,7 @@
+     for index, b in enumerate(boot_images.split()):
+       # common.GetBootableImage() returns the image directly if present.
+       boot_image = common.GetBootableImage(
+-          "IMAGES/" + b, b, OPTIONS.input_tmp, "BOOT")
++          "IMAGES/" + b, b, OPTIONS.input_tmp, "BOOT", dev_nodes=not has_init_boot)
+       # boot.img may be unavailable in some targets (e.g. aosp_arm64).
+       if boot_image:
+         boot_image_path = os.path.join(OPTIONS.input_tmp, "IMAGES", b)

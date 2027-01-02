@@ -1,0 +1,15 @@
+libzstd: let tqftpserv use it
+
+The modem's carrier files are stored compressed, and tqftpserv unpacks them when
+the modem asks for one.
+
+--- a/Android.bp
++++ b/Android.bp
+@@ -80,6 +80,7 @@
+         "//external/rsync:__subpackages__",
+         "//external/squashfs-tools/squashfs-tools:__subpackages__",
+         "//external/stg:__subpackages__",
++        "//external/tqftpserv:__subpackages__",
+         "//frameworks/libs/binary_translation/tools:__subpackages__",
+         "//packages/modules/adb:__subpackages__",
+         "//packages/modules/Connectivity/bpf/loader", // For standalone 'netbpfloader' cli test util

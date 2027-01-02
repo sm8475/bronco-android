@@ -1,0 +1,79 @@
+ro.apex.updatable=true
+ro.zygote=zygote64
+ro.vendor.product.cpu.abilist=arm64-v8a
+ro.vendor.product.cpu.abilist32=
+ro.vendor.product.cpu.abilist64=arm64-v8a
+ro.vendor.api_level=202604
+ro.board.api_level=202604
+ro.hardware.egl=angle
+ro.hardware.vulkan=freedreno
+ro.hardware.gralloc=minigbm
+ro.opengles.version=196610
+ro.sf.lcd_density=400
+ro.surface_flinger.has_wide_color_display=false
+ro.surface_flinger.has_HDR_display=false
+ro.surface_flinger.max_frame_buffer_acquired_buffers=3
+ro.surface_flinger.supports_background_blur=1
+# The panel keeps one fixed rate; no idle timer and no content detection.
+# Apps that ask for less are drawn at a lower rate on it.
+ro.surface_flinger.use_content_detection_for_refresh_rate=false
+ro.surface_flinger.enable_frame_rate_override=true
+# 5G, 4G, 3G and 2G for a new SIM. AOSP's own default is 3G and 2G.
+ro.telephony.default_network=26
+dalvik.vm.heapstartsize=16m
+dalvik.vm.heapgrowthlimit=256m
+dalvik.vm.heapsize=512m
+dalvik.vm.heaptargetutilization=0.5
+dalvik.vm.heapminfree=8m
+dalvik.vm.heapmaxfree=32m
+dalvik.vm.isa.arm64.features=default
+# The ROM is 64-bit only: it has no loader for dex2oat32.
+dalvik.vm.dex2oat64.enabled=true
+
+# Codec services are AIDL only here, and OMX is gone
+media.c2.hal.selection=aidl
+debug.stagefright.c2inputsurface=-1
+# The audio DSP needs periods of a multiple of 480 frames: 4 of 960, 80 ms in all.
+ro.hardware.audio.tinyalsa.period_count=4
+ro.hardware.audio.tinyalsa.period_size_multiplier=2
+
+# Compressed swap in memory, set up by mmd; size and algorithm as in the stock system
+mmd.zram.enabled=true
+mmd.zram.size=65%
+mmd.zram.comp_algorithm=lz4
+
+# Codec2 buffer pools: shared memory (16), graphics (17, for pictures read by an app) and the
+# display's queue (18). Without 17 the V4L2 decoder has no pool for pictures.
+debug.stagefright.c2-poolmask=458752
+
+ro.soc.manufacturer=QTI
+ro.soc.model=SM8475
+
+# Bluetooth: a profile without its line is off.
+bluetooth.device.class_of_device=90,2,12
+bluetooth.profile.a2dp.source.enabled=true
+bluetooth.profile.asha.central.enabled=true
+bluetooth.profile.avrcp.target.enabled=true
+bluetooth.profile.bap.broadcast.assist.enabled=true
+bluetooth.profile.bap.broadcast.source.enabled=true
+bluetooth.profile.bap.unicast.client.enabled=true
+bluetooth.profile.bas.client.enabled=true
+bluetooth.profile.ccp.server.enabled=true
+bluetooth.profile.csip.set_coordinator.enabled=true
+bluetooth.profile.gatt.enabled=true
+bluetooth.profile.hap.client.enabled=true
+bluetooth.profile.hfp.ag.enabled=true
+# The voice of a headset goes through Android, not straight to the audio DSP.
+bluetooth.hfp.software_datapath.enabled=true
+bluetooth.sco.managed_by_audio=true
+bluetooth.profile.hid.device.enabled=true
+bluetooth.profile.hid.host.enabled=true
+bluetooth.profile.map.server.enabled=true
+bluetooth.profile.mcp.server.enabled=true
+bluetooth.profile.opp.enabled=true
+bluetooth.profile.pan.nap.enabled=true
+bluetooth.profile.pan.panu.enabled=true
+bluetooth.profile.pbap.server.enabled=true
+bluetooth.profile.vcp.controller.enabled=true
+# Otherwise every new SIM starts with data roaming on.
+ro.com.android.dataroaming=false

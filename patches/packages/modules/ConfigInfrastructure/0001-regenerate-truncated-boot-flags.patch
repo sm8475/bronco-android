@@ -1,0 +1,51 @@
+--- a/aconfigd/src/storage_files.rs
++++ b/aconfigd/src/storage_files.rs
+@@ -783,10 +783,19 @@
+ 
+     /// Check if current boot files can be reused
+     fn reuse_boot_storage_files(&self) -> Result<bool, AconfigdError> {
+-        if !self.storage_record.boot_flag_val.exists()
+-            || !self.storage_record.boot_flag_info.exists()
+-        {
+-            return Ok(false);
++        // A reset during a copy can leave a newer but truncated boot file.
++        let record = &self.storage_record;
++        for (boot, source) in [
++            (&record.boot_flag_val, &record.persist_flag_val),
++            (&record.boot_flag_info, &record.persist_flag_info),
++        ] {
++            let Ok(cached) = boot.metadata() else { return Ok(false) };
++            let original = source.metadata().map_err(|errmsg| {
++                AconfigdError::FailToGetFileMetadata { file: source.display().to_string(), errmsg }
++            })?;
++            if cached.len() == 0 || cached.len() != original.len() {
++                return Ok(false);
++            }
+         }
+ 
+         let persist_mtime = *[
+@@ -1573,6 +1582,24 @@
+     }
+ 
+     #[test]
++    fn test_truncated_boot_files() {
++        let container = ContainerMock::new();
++        let root_dir = StorageRootDirMock::new();
++        let mut files = create_mock_storage_files(&container, &root_dir);
++        files.apply_all_staged_overrides(false).unwrap();
++        for path in [
++            files.storage_record.boot_flag_val.clone(),
++            files.storage_record.boot_flag_info.clone(),
++        ] {
++            let expected = std::fs::read(&path).unwrap();
++            std::fs::write(&path, []).unwrap();
++            assert!(!files.reuse_boot_storage_files().unwrap());
++            files.apply_all_staged_overrides(false).unwrap();
++            assert_eq!(std::fs::read(&path).unwrap(), expected);
++        }
++    }
++
++    #[test]
+     fn test_apply_all_staged_overrides() {
+         let container = ContainerMock::new();
+         let root_dir = StorageRootDirMock::new();

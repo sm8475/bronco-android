@@ -1,0 +1,67 @@
+Subject: [PATCH] White balance changes a little in each frame
+
+Twice as fast as before, and without steps.
+
+diff --git a/src/ipa/libipa/awb.cpp b/src/ipa/libipa/awb.cpp
+index b81e3af..299cd4f 100644
+--- a/src/ipa/libipa/awb.cpp
++++ b/src/ipa/libipa/awb.cpp
+@@ -257,7 +257,7 @@ int AwbAlgorithmBase::configure(awb::ActiveState &state)
+ 		state.automatic.gains = RGB<double>{ 1.0 };
+ 
+ 	state.autoEnabled = true;
+-	state.updates = 0;
++	state.target.reset();
+ 	state.manual.colourTemperature = kDefaultColourTemperature;
+ 	state.automatic.colourTemperature = kDefaultColourTemperature;
+ 
+@@ -352,6 +352,11 @@ void AwbAlgorithmBase::prepare(awb::ActiveState &state,
+ 			       awb::FrameContext &frameContext)
+ {
+ 	if (frameContext.autoEnabled) {
++		/* A little in each frame, as steps would show. */
++		constexpr double kSpeed = 0.12;
++		if (state.target)
++			state.automatic.gains = *state.target * kSpeed +
++						state.automatic.gains * (1 - kSpeed);
+ 		frameContext.gains = state.automatic.gains;
+ 		frameContext.colourTemperature = state.automatic.colourTemperature;
+ 	}
+@@ -385,17 +390,11 @@ void AwbAlgorithmBase::process(awb::ActiveState &state,
+ 	 */
+ 	awbResult.gains = awbResult.gains.clamp(gainMin_, gainMax_);
+ 
+-	/* Smooth color gains adjustments. */
+-	double speed = 0.2;
+-	/* Nothing to smooth at first: get to the right colours quickly. */
+-	if (state.updates < 10)
+-		speed = state.updates++ ? 0.5 : 1.0;
+-	double ct = awbResult.colourTemperature;
+-	ct = ct * speed + state.automatic.colourTemperature * (1 - speed);
+-
+ 	state.automatic.colourTemperature = awbResult.colourTemperature;
+-	state.automatic.gains = awbResult.gains * speed +
+-				state.automatic.gains * (1 - speed);
++	/* Nothing to smooth at first. */
++	if (!state.target)
++		state.automatic.gains = awbResult.gains;
++	state.target = awbResult.gains;
+ 
+ 	/* Populate metadata. */
+ 	metadata.set(controls::AwbEnable, frameContext.autoEnabled);
+diff --git a/src/ipa/libipa/awb.h b/src/ipa/libipa/awb.h
+index 9136426..f86c5d4 100644
+--- a/src/ipa/libipa/awb.h
++++ b/src/ipa/libipa/awb.h
+@@ -32,8 +32,10 @@ struct ActiveState {
+ 	Context manual;
+ 	Context automatic;
+ 
++	/* What the automatic gains move to */
++	std::optional<RGB<double>> target;
++
+ 	bool autoEnabled;
+-	unsigned int updates;
+ };
+ 
+ struct FrameContext : public Context {

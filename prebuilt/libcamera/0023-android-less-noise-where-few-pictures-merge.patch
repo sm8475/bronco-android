@@ -1,0 +1,73 @@
+Subject: [PATCH] android: less noise where few pictures could be merged
+
+At the edges, after the hand moved, and where something else moved, most pictures
+are of no use, and the noise of the rest stood out. Average nearby pixels there.
+
+diff --git a/src/android/jpeg/raw_merge.cpp b/src/android/jpeg/raw_merge.cpp
+index 91a2d40..7a1cc92 100644
+--- a/src/android/jpeg/raw_merge.cpp
++++ b/src/android/jpeg/raw_merge.cpp
+@@ -323,6 +323,7 @@ uniform sampler2D tone;
+ uniform mat3 colour;
+ uniform float leastLight;
+ uniform float mostStops;
++uniform float count;
+ 
+ float lightAt(ivec2 p)
+ {
+@@ -360,6 +361,38 @@ float sharpen(ivec2 p, vec4 v)
+ 	return clamp((wanted + 0.002) / (max(centre, 0.0) + 0.002), 0.5, 2.0);
+ }
+ 
++/*
++ * Where few pictures were of use, as at the edges and where something moved, more
++ * noise is left. Average pixels nearby there that differ by no more than that.
++ */
++vec4 calm(ivec2 p, vec4 v)
++{
++	float share = 1.0 - smoothstep(0.3, 0.7, v.a / count);
++	if (share <= 0.0)
++		return v;
++
++	vec3 centre = vec3(0.0);
++	for (int y = -1; y <= 1; y++)
++		for (int x = -1; x <= 1; x++) {
++			vec4 near = texelFetch(sum, clamp(p + ivec2(x, y), ivec2(0), size - 1), 0);
++			centre += near.rgb / near.a / 9.0;
++		}
++
++	vec3 gain = allGains(gl_FragCoord.xy / vec2(size));
++	vec3 variance = (noise.x * max(centre, 0.0) + noise.y * gain) * gain / v.a;
++	vec4 total = vec4(0.0);
++	for (int y = -3; y <= 3; y++)
++		for (int x = -3; x <= 3; x++) {
++			vec4 near = texelFetch(sum, clamp(p + ivec2(x, y), ivec2(0), size - 1), 0);
++			vec3 value = near.rgb / near.a;
++			vec3 d = value - centre;
++			float weight = exp(-dot(d * d / variance, vec3(1.0 / 6.0)));
++			total += vec4(value, 1.0) * weight;
++		}
++	vec3 mean = total.a > 0.01 ? total.rgb / total.a : centre;
++	return vec4(mix(v.rgb / v.a, mean, share), 1.0) * v.a;
++}
++
+ /* See DebayerParams::toneLut. */
+ float curve(float value)
+ {
+@@ -369,7 +402,7 @@ float curve(float value)
+ 
+ void main()
+ {
+-	vec4 v = texelFetch(sum, ivec2(gl_FragCoord.xy), 0);
++	vec4 v = calm(ivec2(gl_FragCoord.xy), texelFetch(sum, ivec2(gl_FragCoord.xy), 0));
+ 	float white = whiteAt(gl_FragCoord.xy / vec2(size));
+ 	vec3 rgb = clamp(colour * clamp(v.rgb / v.a, 0.0, white), 0.0, white);
+ 	rgb = min(rgb * sharpen(ivec2(gl_FragCoord.xy), v), white);
+@@ -666,6 +699,7 @@ bool RawMerger::Gpu::run(std::span<const Picture> pictures, const Settings &sett
+ 	const Texture area = texture(small.width, small.height, GL_RG16F, true);
+ 	fill(area, GL_RG, GL_FLOAT, lines.data());
+ 	set("develop", "leastLight", kLeastLight);
++	set("develop", "count", pictures.size());
+ 	set("develop", "mostStops", std::log2(settings.headroom) + 1.0f);
+ 
+ 	const Texture output = texture(width, height, GL_RGBA8, false);

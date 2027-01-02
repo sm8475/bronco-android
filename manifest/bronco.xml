@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Projects for the ThinkPhone on top of LineageOS 24. Copy it to .repo/local_manifests/. -->
+<manifest>
+  <remote name="bronco-github" fetch="https://github.com" />
+  <remote name="bronco-lineage-gitlab" fetch="https://gitlab.com" />
+
+  <project path="device/motorola/bronco" name="sm8475/bronco-android" remote="bronco-github" revision="lineage-24.0">
+    <linkfile src="external/fastrpc.bp" dest="external/qcom-fastrpc/Android.bp" />
+    <linkfile src="external/hexagonrpc.bp" dest="external/hexagonrpc/Android.bp" />
+    <linkfile src="external/qrtr.bp" dest="external/qrtr/Android.bp" />
+    <linkfile src="external/rmtfs.bp" dest="external/rmtfs/Android.bp" />
+    <linkfile src="external/tqftpserv.bp" dest="external/tqftpserv/Android.bp" />
+  </project>
+  <project path="kernel/motorola/sm8475" name="sm8475/linux" remote="bronco-github" revision="fd7d5f1b9461a3450cff68b47e6f7f1c12a9275e" upstream="refs/heads/main" />
+  <project path="vendor/motorola/bronco-firmware" name="sm8475/bronco-firmware" remote="bronco-github" revision="1d262f807d532fea0a82fd7ec403f099b054445c" upstream="refs/heads/main" />
+
+  <!-- Files and settings for the modem, sensors, phone network, sound of calls -->
+  <project path="hardware/motorola" name="LineageOS/android_hardware_motorola" remote="bronco-github" revision="9eb8280077d48d56c278dcdf88f0d26256e0c74a" />
+  <project path="external/qcom-fastrpc" name="qualcomm/fastrpc" remote="bronco-github" revision="cee3789f0dad7238908acf3c6fded7d17a71ba6a" />
+  <project path="external/hexagonrpc" name="linux-msm/hexagonrpc" remote="bronco-github" revision="refs/tags/v0.4.0" />
+  <project path="external/qrtr" name="linux-msm/qrtr" remote="bronco-github" revision="29e36ae164389580a0f8ea7a7fdb728140ae978d" />
+  <project path="external/rmtfs" name="linux-msm/rmtfs" remote="bronco-github" revision="b30a3eb38f9af283f18dbd3c7755653efc52c094" />
+  <project path="external/tqftpserv" name="linux-msm/tqftpserv" remote="bronco-github" revision="eb4b9a04ff92d2753ededf32cc3b6ed287f6e29b" />
+  <project path="external/qcom-open-daemons" name="christiaan/qcom-open-daemons" remote="bronco-github" revision="21047ea9ecd98cef9f4303550bcffa3b1d507183" />
+</manifest>

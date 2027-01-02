@@ -1,0 +1,18 @@
+Subject: [PATCH] softisp: awb: ignore coloured things sooner
+
+A wooden floor made white walls blue. What is more than 10 % from grey has a colour
+of its own.
+
+diff --git a/src/ipa/softisp/algorithms/awb.cpp b/src/ipa/softisp/algorithms/awb.cpp
+index 4809dc1..e07b638 100644
+--- a/src/ipa/softisp/algorithms/awb.cpp
++++ b/src/ipa/softisp/algorithms/awb.cpp
+@@ -58,7 +58,7 @@ public:
+ 		 */
+ 		if (!zones_.empty()) {
+ 			constexpr double kCount = 20.0;
+-			constexpr double kLimit = 0.03;
++			constexpr double kLimit = 0.01;
+ 			double sum = 0;
+ 			for (const Zone &zone : zones_) {
+ 				const double r = gains.r() * zone.rg - 1.0;

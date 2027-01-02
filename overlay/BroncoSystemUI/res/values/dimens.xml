@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- SystemUI sizes the fingerprint icon in micrometres. The panel is 68 mm across 1080 pixels. -->
+    <item name="pixel_pitch" type="dimen" format="float">62.963</item>
+    <!-- Measured on the phone: with 8dp the clock started 10 px left of the shade's. -->
+    <dimen name="status_bar_padding_start">12dp</dimen>
+    <!-- Room for the 6dp privacy dot. The default 20dp put the battery 30 px
+         further from the edge than the clock. -->
+    <dimen name="ongoing_appops_dot_min_padding">8dp</dimen>
+</resources>

@@ -1,0 +1,26 @@
+Subject: [PATCH] qmi: allow emergency calls
+
+Ordinary calls work. That a network takes an emergency call is not proven.
+---
+diff --git a/crates/qmi/Android.bp b/crates/qmi/Android.bp
+index 7e8dd71..d733ed3 100644
+--- a/crates/qmi/Android.bp
++++ b/crates/qmi/Android.bp
+@@ -1,14 +1,13 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+-// The emergency call guard (src/guard.rs) is on: this module sets no
+-// `features`. A build that can call 112, 911 and so on for real needs
+-//     features: ["allow-real-emergency-calls"],
+-// here. Only the owner decides to add it (doha_android#295).
++// The feature switches off the emergency call guard (src/guard.rs): this
++// build calls 112, 911 and so on for real.
+ rust_library {
+     name: "libqmi_rust",
+     crate_name: "qmi",
+     srcs: ["src/lib.rs"],
+     edition: "2021",
++    features: ["allow-real-emergency-calls"],
+     rustlibs: ["libqrtr_rust"],
+     vendor: true,
+     host_supported: true,

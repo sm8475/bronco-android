@@ -1,0 +1,6 @@
+# The slot flags are in the partition tables of the disks that hold slot partitions.
+allow hal_bootctl_default block_device:dir r_dir_perms;
+allow hal_bootctl_default block_device:lnk_file r_file_perms;
+allow hal_bootctl_default dev_type:blk_file getattr;
+allow hal_bootctl_default ufs_disk_device:blk_file rw_file_perms;
+get_prop(hal_bootctl_default, bootloader_prop)

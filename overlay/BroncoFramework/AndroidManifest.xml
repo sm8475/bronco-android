@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Settings the framework needs from the device. The ROM's own common overlay also
+     turns on telephony and always-on display features, so it is not used. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="org.bronco.overlay.framework">
+    <application android:hasCode="false" />
+    <overlay android:targetPackage="android"
+             android:isStatic="true"
+             android:priority="900" />
+</manifest>

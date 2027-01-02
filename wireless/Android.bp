@@ -1,0 +1,22 @@
+sh_binary {
+    name: "bronco-radio",
+    vendor: true,
+    src: "bronco-radio.sh",
+    filename: "bronco-radio",
+    init_rc: ["bronco-radio.rc"],
+    required: ["bronco-wowlan", "bt-set-addr", "iw_vendor"],
+}
+
+sh_binary {
+    name: "bronco-wowlan",
+    vendor: true,
+    src: "bronco-wowlan.sh",
+    filename: "bronco-wowlan",
+}
+
+cc_binary {
+    name: "bt-set-addr",
+    vendor: true,
+    srcs: ["bt-set-addr.c"],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+}

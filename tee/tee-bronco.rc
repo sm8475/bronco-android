@@ -1,0 +1,22 @@
+# Keys and PINs in the phone's secure world (QSEE), with Motorola's key service.
+on init
+    # egisfod64 is the app of the fingerprint reader. The key service may write RPMB only where it keeps the PINs.
+    exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -d /vendor/lib/modules qcom_qseecom_compat app_allowlist=keymaster64,egisfod64 app_signed_names=egisfod64:fingerprint listener_allowlist=0xb,0xa,0x7000 rpmb_read=1 rpmb_write=0x68-0x97
+    wait /dev/qseecom 5
+    wait /dev/dma_heap/qcom,qseecom 5
+    start vendor.qsee-timed
+
+service vendor.qsee-timed /vendor/bin/qsee-timed
+    class early_hal
+    user system
+    group system drmrpc
+
+service vendor.keymint-qti /vendor/bin/hw/android.hardware.security.keymint-service-qti
+    class early_hal
+    user system
+    group system drmrpc
+
+service vendor.gatekeeper-qsee /vendor/bin/hw/android.hardware.gatekeeper-service.qsee
+    class early_hal
+    user system
+    group system drmrpc

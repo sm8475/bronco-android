@@ -1,0 +1,403 @@
+Subject: [PATCH] gnss: give the engine predicted orbits
+
+The framework downloads them (PSDS), so that the first fix comes sooner.
+---
+diff --git a/crates/gnss-core/src/state.rs b/crates/gnss-core/src/state.rs
+index bb52683..1f850b5 100644
+--- a/crates/gnss-core/src/state.rs
++++ b/crates/gnss-core/src/state.rs
+@@ -15,12 +15,13 @@ use qmi::{DecodeError, Message, MessageType, Sensitive};
+ pub const CAPABILITIES: i32 = capability::SCHEDULING | capability::ON_DEMAND_TIME;
+ 
+ /// The LOC events registered: fixes, satellites, NMEA, engine state and
+-/// requests for the time.
++/// requests for the time and for predicted orbits.
+ pub const EVENTS: u64 = loc::event::POSITION_REPORT
+     | loc::event::GNSS_SV_INFO
+     | loc::event::NMEA
+     | loc::event::ENGINE_STATE
+-    | loc::event::INJECT_TIME_REQUEST;
++    | loc::event::INJECT_TIME_REQUEST
++    | loc::event::INJECT_PREDICTED_ORBITS_REQUEST;
+ 
+ /// The shortest fix interval asked of the modem, in milliseconds (the
+ /// framework's usual 1 Hz; faster rates are untested on doha's modem).
+@@ -92,6 +93,8 @@ pub enum Event {
+     EngineState(u32),
+     /// The modem asks for the time.
+     TimeWanted,
++    /// The modem asks for predicted orbits.
++    OrbitsWanted,
+ }
+ 
+ impl Event {
+@@ -107,6 +110,7 @@ impl Event {
+             loc::msg::NMEA => Event::Nmea(loc::parse_nmea(m)?),
+             loc::msg::ENGINE_STATE => Event::EngineState(loc::parse_engine_state(m)?),
+             loc::msg::INJECT_TIME_REQUEST => Event::TimeWanted,
++            loc::msg::INJECT_PREDICTED_ORBITS_REQUEST => Event::OrbitsWanted,
+             _ => return Ok(None),
+         }))
+     }
+@@ -129,6 +133,8 @@ pub enum Callback {
+     },
+     /// `gnssRequestTimeCb`.
+     RequestTime,
++    /// `IGnssPsdsCallback.downloadRequestCb`.
++    RequestOrbits,
+ }
+ 
+ /// What to do after an event, in order.
+@@ -189,6 +195,7 @@ impl GnssState {
+         match event {
+             Event::Framework(r) => self.request(r, now, &mut out),
+             Event::TimeWanted => out.push(Action::Notify(Callback::RequestTime)),
++            Event::OrbitsWanted => out.push(Action::Notify(Callback::RequestOrbits)),
+             // Help only: a session runs without it.
+             Event::CommandFailed(Command::InjectTime { .. }) => {}
+             Event::ServiceUp => {
+diff --git a/crates/qmi/src/loc.rs b/crates/qmi/src/loc.rs
+index f32a291..6c53719 100644
+--- a/crates/qmi/src/loc.rs
++++ b/crates/qmi/src/loc.rs
+@@ -27,11 +27,13 @@ pub mod msg {
+     pub const GNSS_SV_INFO: u16 = 0x0025;
+     pub const NMEA: u16 = 0x0026;
+     pub const INJECT_TIME_REQUEST: u16 = 0x0028;
++    pub const INJECT_PREDICTED_ORBITS_REQUEST: u16 = 0x0029;
+     pub const ENGINE_STATE: u16 = 0x002b;
+     /// Request, response and the indication carrying the outcome.
+     pub const INJECT_UTC_TIME: u16 = 0x0038;
+     pub const SET_ENGINE_LOCK: u16 = 0x003a;
+     pub const SET_OPERATION_MODE: u16 = 0x004a;
++    pub const INJECT_XTRA_DATA: u16 = 0x00a7;
+ }
+ 
+ /// Register Events mask bits (`QmiLocEventRegistrationFlag`).
+@@ -191,6 +193,26 @@ pub fn inject_utc_time_request(time_ms: u64, uncertainty_ms: u32) -> Vec<u8> {
+         .expect("fixed size")
+ }
+ 
++/// The most orbit data one Inject Xtra Data request can carry.
++const XTRA_PART: usize = 1024;
++
++/// Inject Xtra Data requests: the predicted orbits file `data` in parts,
++/// numbered from 1. None if it is empty or too long.
++pub fn inject_xtra_data_requests(data: &[u8]) -> Option<Vec<Vec<u8>>> {
++    let size = u32::try_from(data.len()).ok().filter(|&n| n > 0)?;
++    let parts = u16::try_from(data.len().div_ceil(XTRA_PART)).ok()?;
++    let request = |(part, number): (&[u8], u16)| {
++        TlvWriter::new()
++            .put(0x01, &size)
++            .put(0x02, &parts)
++            .put(0x03, &number)
++            .put_var_array(0x04, part, LenPrefix::U16)
++            .finish()
++            .expect("small part")
++    };
++    Some(data.chunks(XTRA_PART).zip(1..=parts).map(request).collect())
++}
++
+ /// Set Operation Mode request.
+ pub fn set_operation_mode_request(mode: u32) -> Vec<u8> {
+     TlvWriter::new()
+@@ -501,6 +523,25 @@ impl<T: Transport> Loc<T> {
+         Ok(indication_status(&ind)?)
+     }
+ 
++    /// Gives the engine a predicted orbits file; returns the first [`status`]
++    /// that isn't success. `timeout` counts for each part.
++    pub fn inject_xtra_data(&mut self, data: &[u8], timeout: Duration) -> Result<u32, Error> {
++        let Some(requests) = inject_xtra_data_requests(data) else {
++            return Ok(status::INVALID_PARAMETER);
++        };
++        for r in requests {
++            let ind = self
++                .client
++                .call_and_wait(msg::INJECT_XTRA_DATA, &r, msg::INJECT_XTRA_DATA, timeout)?
++                .ok_or(Error::Timeout)?;
++            match indication_status(&ind)? {
++                status::SUCCESS => {}
++                s => return Ok(s),
++            }
++        }
++        Ok(status::SUCCESS)
++    }
++
+     /// Starts a positioning session.
+     pub fn start(&mut self, req: &Start, timeout: Duration) -> Result<(), Error> {
+         self.client.call(msg::START, &req.encode(), timeout)?;
+@@ -520,6 +561,17 @@ mod tests {
+     use crate::service::testutil::*;
+     use crate::{Client, Encode, MessageType};
+ 
++    #[test]
++    fn xtra_parts() {
++        assert_eq!(inject_xtra_data_requests(&[]), None);
++        let r = inject_xtra_data_requests(&[7; 1025]).unwrap();
++        assert_eq!(r.len(), 2);
++        assert_eq!(
++            r[1],
++            [1, 4, 0, 1, 4, 0, 0, 2, 2, 0, 2, 0, 3, 2, 0, 2, 0, 4, 3, 0, 1, 0, 7]
++        );
++    }
++
+     #[test]
+     fn requests_bytes() {
+         assert_eq!(
+diff --git a/daemons/gnss-hal/src/gnss.rs b/daemons/gnss-hal/src/gnss.rs
+index 7f895f2..dfa1b21 100644
+--- a/daemons/gnss-hal/src/gnss.rs
++++ b/daemons/gnss-hal/src/gnss.rs
+@@ -13,7 +13,7 @@
+ 
+ use gnss_core::driver::{self, Failure};
+ use gnss_core::{Action, Callback, Event, GnssState, Now, Request};
+-use qmi::loc::Loc;
++use qmi::loc::{self, Loc};
+ use qmi::Transport;
+ use std::collections::VecDeque;
+ use std::sync::mpsc::Sender;
+@@ -114,6 +114,18 @@ impl<T: Transport, C: Callbacks> Gnss<T, C> {
+         self.drain();
+     }
+ 
++    /// Gives the modem a predicted orbits file. Help only: a failure is
++    /// logged, and the modem asks again.
++    pub fn inject_orbits(&mut self, data: &[u8]) {
++        let Some(loc) = self.loc.as_mut() else { return };
++        match loc.inject_xtra_data(data, COMMAND_TIMEOUT) {
++            Ok(loc::status::SUCCESS) => info!("predicted orbits: {} bytes", data.len()),
++            Ok(s) => warn!("predicted orbits refused: LOC status {s}"),
++            Err(e) => warn!("predicted orbits: {e}"),
++        }
++        self.drain();
++    }
++
+     /// Reads what the LOC socket has (without waiting) and applies its
+     /// indications.
+     pub fn process(&mut self) {
+@@ -256,6 +268,17 @@ mod tests {
+         g
+     }
+ 
++    #[test]
++    fn orbits_go_in_parts_beside_a_session() {
++        let mock = MockLoc::leak();
++        let rec = Recorder::default();
++        let mut g = started(mock, &rec);
++        let before = mock.sent_ids().len();
++        g.inject_orbits(&[7; 1025]);
++        assert_eq!(mock.sent_ids()[before..], [msg::INJECT_XTRA_DATA; 2]);
++        assert_eq!(g.session(), Some(1));
++    }
++
+     #[test]
+     fn registers_on_attach_then_starts_standalone() {
+         let mock = MockLoc::leak();
+diff --git a/daemons/gnss-hal/src/hal/mod.rs b/daemons/gnss-hal/src/hal/mod.rs
+index 8b548fb..8c2d424 100644
+--- a/daemons/gnss-hal/src/hal/mod.rs
++++ b/daemons/gnss-hal/src/hal/mod.rs
+@@ -28,6 +28,9 @@ mod stubs;
+ 
+ use g::IGnss::{BnGnss, IGnss};
+ use g::IGnssCallback::IGnssCallback;
++use g::IGnssPsds::{BnGnssPsds, IGnssPsds};
++use g::IGnssPsdsCallback::IGnssPsdsCallback;
++use g::PsdsType::PsdsType;
+ 
+ /// `gnssSetSystemInfoCb`: what the framework shows as the GNSS hardware.
+ /// The engine is the modem's; its firmware year isn't known to us, so
+@@ -58,15 +61,23 @@ fn check(what: &str, r: binder::Result<()>) {
+ }
+ 
+ /// The callback the framework registered.
+-#[derive(Default)]
+-struct CallbackSlot(Mutex<Option<Cb>>);
++struct Slot<T>(Mutex<Option<T>>);
+ 
+-impl CallbackSlot {
+-    fn get(&self) -> Option<Cb> {
++type CallbackSlot = Slot<Cb>;
++type PsdsSlot = Slot<Strong<dyn IGnssPsdsCallback>>;
++
++impl<T> Default for Slot<T> {
++    fn default() -> Self {
++        Slot(Mutex::new(None))
++    }
++}
++
++impl<T: Clone> Slot<T> {
++    fn get(&self) -> Option<T> {
+         self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+     }
+ 
+-    fn set(&self, cb: Option<Cb>) {
++    fn set(&self, cb: Option<T>) {
+         *self.0.lock().unwrap_or_else(|p| p.into_inner()) = cb;
+     }
+ }
+@@ -75,8 +86,17 @@ impl CallbackSlot {
+ /// go out between `gnssAcquireWakelockCb` and `gnssReleaseWakelockCb`, as
+ /// the AIDL asks, so the framework can pass them on before the device
+ /// suspends. Without a registered callback they are dropped.
+-fn deliver(rx: Receiver<Callback>, slot: Arc<CallbackSlot>) {
++fn deliver(rx: Receiver<Callback>, slot: Arc<CallbackSlot>, psds: Arc<PsdsSlot>) {
+     for c in rx {
++        if c == Callback::RequestOrbits {
++            if let Some(cb) = psds.get() {
++                check(
++                    "downloadRequestCb",
++                    cb.downloadRequestCb(PsdsType::LONG_TERM),
++                );
++            }
++            continue;
++        }
+         let Some(cb) = slot.get() else { continue };
+         check("gnssAcquireWakelockCb", cb.gnssAcquireWakelockCb());
+         // The error strings name the call, never the values passed.
+@@ -97,15 +117,40 @@ fn deliver(rx: Receiver<Callback>, slot: Arc<CallbackSlot>) {
+                 cb.gnssNmeaCb(*timestamp_ms, sentence.expose()),
+             ),
+             Callback::RequestTime => check("gnssRequestTimeCb", cb.gnssRequestTimeCb()),
++            Callback::RequestOrbits => {}
+         }
+         check("gnssReleaseWakelockCb", cb.gnssReleaseWakelockCb());
+     }
+ }
+ 
++/// `IGnssPsds`: Qualcomm's predicted orbits (XTRA) are the long-term type.
++struct Psds {
++    shared: Arc<Shared<Sender<Callback>>>,
++    slot: Arc<PsdsSlot>,
++}
++
++impl Interface for Psds {}
++
++impl IGnssPsds for Psds {
++    fn injectPsdsData(&self, kind: PsdsType, data: &[u8]) -> R {
++        if kind != PsdsType::LONG_TERM {
++            return Err(Status::from(ExceptionCode::ILLEGAL_ARGUMENT));
++        }
++        self.shared.inject_orbits(data);
++        Ok(())
++    }
++
++    fn setCallback(&self, cb: &Strong<dyn IGnssPsdsCallback>) -> R {
++        self.slot.set(Some(cb.clone()));
++        Ok(())
++    }
++}
++
+ /// `IGnss/default`.
+ pub struct GnssHal {
+     shared: Arc<Shared<Sender<Callback>>>,
+     slot: Arc<CallbackSlot>,
++    psds: Arc<PsdsSlot>,
+ }
+ 
+ impl Interface for GnssHal {}
+@@ -204,8 +249,15 @@ impl IGnss for GnssHal {
+ 
+     // Nullable extensions: not offered, answered UNSUPPORTED_OPERATION
+     // rather than a null binder (see `not_offered`).
+-    fn getExtensionPsds(&self) -> binder::Result<Option<Strong<dyn g::IGnssPsds::IGnssPsds>>> {
+-        not_offered()
++    fn getExtensionPsds(&self) -> binder::Result<Option<Strong<dyn IGnssPsds>>> {
++        let psds = Psds {
++            shared: self.shared.clone(),
++            slot: self.psds.clone(),
++        };
++        Ok(Some(BnGnssPsds::new_binder(
++            psds,
++            BinderFeatures::default(),
++        )))
+     }
+ 
+     fn getExtensionGnssBatching(
+@@ -305,6 +357,7 @@ pub fn main() -> ExitCode {
+         }
+     };
+     let slot = Arc::new(CallbackSlot::default());
++    let psds = Arc::new(PsdsSlot::default());
+     {
+         let shared = shared.clone();
+         std::thread::Builder::new()
+@@ -313,15 +366,15 @@ pub fn main() -> ExitCode {
+             .expect("spawn the modem thread");
+     }
+     {
+-        let slot = slot.clone();
++        let (slot, psds) = (slot.clone(), psds.clone());
+         std::thread::Builder::new()
+             .name("callbacks".into())
+-            .spawn(move || deliver(rx, slot))
++            .spawn(move || deliver(rx, slot, psds))
+             .expect("spawn the callback thread");
+     }
+ 
+     let name = format!("{}/default", <g::IGnss::BpGnss as IGnss>::get_descriptor());
+-    let hal = BnGnss::new_binder(GnssHal { shared, slot }, BinderFeatures::default());
++    let hal = BnGnss::new_binder(GnssHal { shared, slot, psds }, BinderFeatures::default());
+     if let Err(e) = binder::add_service(&name, hal.as_binder()) {
+         error!("registering {name}: {e:?}");
+         return ExitCode::FAILURE;
+diff --git a/daemons/gnss-hal/src/main.rs b/daemons/gnss-hal/src/main.rs
+index cc3e864..a320952 100644
+--- a/daemons/gnss-hal/src/main.rs
++++ b/daemons/gnss-hal/src/main.rs
+@@ -85,7 +85,6 @@ mod extension_tests {
+     #[test]
+     fn nullable_getters_fail_unsupported() {
+         let nullable = [
+-            "getExtensionPsds",
+             "getExtensionGnssBatching",
+             "getExtensionGnssGeofence",
+             "getExtensionGnssNavigationMessage",
+@@ -95,7 +94,8 @@ mod extension_tests {
+             let expect_unsupported = nullable.contains(&name.as_str());
+             assert_eq!(body.contains("not_offered()"), expect_unsupported, "{name}");
+             if !expect_unsupported {
+-                assert!(body.contains("Ok(stubs::"), "{name} must return a stub");
++                let binder = body.contains("Ok(stubs::") || body.contains("::new_binder(");
++                assert!(binder, "{name} must return a binder");
+             }
+         }
+         assert!(HAL.contains("Err(Status::from(ExceptionCode::UNSUPPORTED_OPERATION))"));
+diff --git a/daemons/gnss-hal/src/service.rs b/daemons/gnss-hal/src/service.rs
+index 988f69b..e18827f 100644
+--- a/daemons/gnss-hal/src/service.rs
++++ b/daemons/gnss-hal/src/service.rs
+@@ -69,6 +69,12 @@ impl<C: Callbacks + Send> Shared<C> {
+         self.wake();
+     }
+ 
++    /// `IGnssPsds.injectPsdsData`.
++    pub fn inject_orbits(&self, data: &[u8]) {
++        self.lock().inject_orbits(data);
++        self.wake();
++    }
++
+     fn wake(&self) {
+         let one: u64 = 1;
+         // SAFETY: writes 8 bytes from a valid u64.
+diff --git a/daemons/gnss-hal/src/testutil.rs b/daemons/gnss-hal/src/testutil.rs
+index e487344..054d271 100644
+--- a/daemons/gnss-hal/src/testutil.rs
++++ b/daemons/gnss-hal/src/testutil.rs
+@@ -140,7 +140,13 @@ impl Transport for MockLoc {
+             let tlvs = TlvWriter::new().put(0x01, &st).finish().unwrap();
+             self.push(MessageType::Indication, 0, id, tlvs);
+         }
+-        if [loc::msg::SET_ENGINE_LOCK, loc::msg::INJECT_UTC_TIME].contains(&id) && failure.is_none()
++        if [
++            loc::msg::SET_ENGINE_LOCK,
++            loc::msg::INJECT_UTC_TIME,
++            loc::msg::INJECT_XTRA_DATA,
++        ]
++        .contains(&id)
++            && failure.is_none()
+         {
+             let tlvs = TlvWriter::new().put(0x01, &0u32).finish().unwrap();
+             self.push(MessageType::Indication, 0, id, tlvs);

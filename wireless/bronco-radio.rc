@@ -1,0 +1,37 @@
+# Wi-Fi and Bluetooth
+on post-fs-data
+    mkdir /data/vendor/wifi 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa/sockets 0770 wifi wifi
+    mkdir /data/vendor/wifi/hostapd 0770 wifi wifi
+    mkdir /data/vendor/wifi/hostapd/sockets 0770 wifi wifi
+    setprop wifi.interface wlan0
+
+on property:init.svc.vendor.modules=stopped
+    start bronco-radio
+
+service bronco-radio /vendor/bin/bronco-radio ${ro.boot.btmacaddr:-none}
+    user root
+    group root
+    disabled
+    oneshot
+
+# The kernel hides hci0 from the HAL until it has an address.
+on property:vendor.bronco.bluetooth=ready
+    start vendor.bluetooth-default
+
+service vendor.bluetooth-default /vendor/bin/hw/android.hardware.bluetooth-service.default
+    override
+    user bluetooth
+    group bluetooth
+    capabilities BLOCK_SUSPEND NET_ADMIN SYS_NICE
+    disabled
+
+service bronco-wowlan /vendor/bin/bronco-wowlan
+    user root
+    group root net_admin
+    disabled
+    oneshot
+
+on property:vendor.bronco.wifi=ready
+    start bronco-wowlan

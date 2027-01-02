@@ -1,0 +1,143 @@
+Subject: [PATCH] ipa: softisp: af: no scans in videos while the distance stays
+
+What is in the picture changes all the time when somebody films by hand. The
+contrast autofocus took that for a new scene and scanned about every second,
+which looks like a pulse.
+
+Scan in videos only when the picture has lost half of its sharpness for a while.
+For any other change look at the neighbouring lens positions and follow in small
+steps, which nobody sees.
+---
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index 3f5928e..8f90ecd 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -84,6 +84,21 @@ constexpr double kStill = 1.1;
+ /* Do not wait for that any longer than this. */
+ constexpr unsigned int kLongChangedCount = 8;
+ 
++/*
++ * In videos what is in the picture changes all the time, at the same distance.
++ * Only a picture that lost this much of its sharpness for so long needs a scan...
++ */
++constexpr double kLost = 2;
++constexpr unsigned int kLostCount = 15;
++/* What is left of the expected sharpness when the lens has settled again */
++constexpr double kForget = 0.7;
++/* ...and any other change a look at the neighbouring positions, which nobody sees. */
++constexpr unsigned int kSmoothChangedCount = 15;
++/* Frames between two of these */
++constexpr uint32_t kSmoothPause = 90;
++/* So many small steps after each other, instead of a scan */
++constexpr unsigned int kSmoothSteps = 10;
++
+ /*
+  * The scene may move during a scan, which makes its result worthless. Scan again
+  * when this share of the picture differs from what the scan saw at the position
+@@ -147,6 +162,8 @@ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 	manual_ = false;
+ 	resume_ = 0;
+ 	retries_ = 0;
++	sharpness_ = 0;
++	blind_ = false;
+ 	window_ = {};
+ 	good_ = -1;
+ 	reference_.clear();
+@@ -365,6 +382,7 @@ void Af::startCheck(IPAContext &context, uint32_t frame)
+ 
+ 	resetMap();
+ 	map_.add(centre, readings_);
++	origin_ = centre;
+ 	checking_ = true;
+ 	scanned_ = means_;
+ 	fineFrom_ = std::max(centre - small, min_);
+@@ -446,14 +464,22 @@ void Af::fine(IPAContext &context, uint32_t frame)
+ 	const int32_t small = std::max(step_ / 3, 1);
+ 	const int32_t position = map_.refine(fineFrom_, fineTo_);
+ 
++	/* What was measured of a scene that moved says nothing about the lens. */
++	const bool gentle = smooth_ && checking_;
++	if (gentle && differs(scanned_, kMoving)) {
++		finish(context, frame, origin_, true);
++		return;
++	}
++	const unsigned int most = gentle ? kSmoothSteps : 3;
++
+ 	/* The peak may be beyond the last of them. */
+-	if (extended_ < 3 && position <= fineFrom_ + small / 4 && fineFrom_ > min_) {
++	if (extended_ < most && position <= fineFrom_ + small / 4 && fineFrom_ > min_) {
+ 		extended_++;
+ 		fineFrom_ = std::max(fineFrom_ - small, min_);
+ 		move(context, frame, fineFrom_);
+ 		return;
+ 	}
+-	if (extended_ < 3 && position >= fineTo_ - small / 4 && fineTo_ < max_) {
++	if (extended_ < most && position >= fineTo_ - small / 4 && fineTo_ < max_) {
+ 		extended_++;
+ 		fineTo_ = std::min(fineTo_ + small, max_);
+ 		move(context, frame, fineTo_);
+@@ -464,7 +490,17 @@ void Af::fine(IPAContext &context, uint32_t frame)
+ 	FocusMap::Result result;
+ 	const bool edge = (position <= fineFrom_ + small / 4 && fineFrom_ > min_) ||
+ 			  (position >= fineTo_ - small / 4 && fineTo_ < max_);
+-	if (checking_ && (edge || !map_.choose(result)) && retries_ < kRetries) {
++	/* Nothing changes with the lens: far out of focus, or nothing to see. Look once. */
++	if (gentle && !map_.choose(result)) {
++		if (!blind_) {
++			blind_ = true;
++			startScan(context, frame);
++			return;
++		}
++	} else if (gentle) {
++		blind_ = false;
++	}
++	if (checking_ && !smooth_ && (edge || !map_.choose(result)) && retries_ < kRetries) {
+ 		retries_++;
+ 		startScan(context, frame);
+ 		return;
+@@ -874,6 +910,9 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 				for (const auto &reading : readings_)
+ 					reference_.push_back(reading.sharpness);
+ 				referenceMean_ = mean_;
++				/* A blurred picture must not become what is expected. */
++				sharpness_ = std::max(now, sharpness_ * kForget);
++				lost_ = 0;
+ 				count_ = 0;
+ 			}
+ 			previous_ = now;
+@@ -886,7 +925,18 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 		else
+ 			count_ = 0;
+ 
+-		if ((!smooth_ && count_ >= kChangedCount && ratio(now, previous_) < kStill && !differs(before_, kMoving)) ||
++		if (smooth_) {
++			lost_ = now * kLost < sharpness_ ? lost_ + 1 : 0;
++			if (frame < lastMove_ + kSmoothPause)
++				break;
++			if (lost_ >= kLostCount)
++				startScan(context, frame);
++			else if (count_ >= kSmoothChangedCount && !differs(before_, kMoving))
++				startCheck(context, frame);
++			break;
++		}
++
++		if ((count_ >= kChangedCount && ratio(now, previous_) < kStill && !differs(before_, kMoving)) ||
+ 		    count_ >= kLongChangedCount)
+ 			startScan(context, frame);
+ 		previous_ = now;
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+index 50ee853..8d66ce4 100644
+--- a/src/ipa/softisp/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -162,6 +162,11 @@ private:
+ 	/* Sharpness when the lens came to rest */
+ 	std::vector<double> reference_;
+ 	double referenceMean_ = 0;
++	double sharpness_ = 0;
++	/* Statistics in a row with much less than that, for videos */
++	unsigned int lost_ = 0;
++	/* The last look around in a video saw nothing */
++	bool blind_ = false;
+ 	double change_ = 0;
+ 	double previous_ = 0;
+ 	unsigned int count_ = 0;

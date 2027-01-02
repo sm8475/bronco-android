@@ -1,0 +1,129 @@
+Subject: [PATCH] softisp: agc: spread changes over the frames between statistics
+
+The brightness of the preview changed in steps every fourth frame.
+
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index ffd6d49..2eb4edf 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -45,6 +45,10 @@ struct SwIspStats {
+ 	 * \brief Number of unsaturated pixels accumulated in \a sum_
+ 	 */
+ 	uint64_t numPixels_;
++	/**
++	 * \brief Statistics come once in this many frames
++	 */
++	static constexpr unsigned int kInterval = 4;
+ 	/**
+ 	 * \brief Number of bins in the yHistogram
+ 	 */
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 3ec4668..51f1026 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -46,7 +46,7 @@ public:
+ 	 * Run stats once every 4 frames to ensure any previous
+ 	 * exposure changes have been applied.
+ 	 */
+-	static constexpr uint32_t kStatPerNumFrames = 4;
++	static constexpr uint32_t kStatPerNumFrames = SwIspStats::kInterval;
+ 
+ 	bool isValid() const { return sharedStats_.fd().isValid(); }
+ 
+diff --git a/src/ipa/softisp/algorithms/agc.cpp b/src/ipa/softisp/algorithms/agc.cpp
+index c5d16ae..5f7d1a3 100644
+--- a/src/ipa/softisp/algorithms/agc.cpp
++++ b/src/ipa/softisp/algorithms/agc.cpp
+@@ -78,6 +78,7 @@ int Agc::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &co
+ 	const auto it = sensitivities_.find(readoutSize(context.sensorInfo));
+ 	context.configuration.sensitivity = it != sensitivities_.end() ? it->second : 1.0;
+ 	measured_ = 0;
++	glide_ = {};
+ 
+ 	return agc_.configure(context.configuration.agc, context.activeState.agc, {
+ 		.sensorInfo = context.sensorInfo,
+@@ -151,6 +152,27 @@ void Agc::keepHighlights(IPAContext &context, IPAFrameContext &frameContext,
+ 							context.configuration.agc.lineDuration);
+ }
+ 
++/*
++ * Statistics come once in a few frames. Spread each change over the frames until
++ * the next ones, as it shows as a step otherwise.
++ */
++void Agc::glide(IPAContext &context)
++{
++	if (!glide_.frames)
++		return;
++
++	auto &automatic = context.activeState.agc.automatic;
++	const double part = 1.0 / glide_.frames--;
++	const auto towards = [part](double from, double to) {
++		return from * std::pow(to / from, part);
++	};
++
++	automatic.exposure = std::lround(towards(automatic.exposure, glide_.exposure));
++	automatic.gain = towards(automatic.gain, glide_.gain);
++	automatic.digitalGain = towards(automatic.digitalGain, glide_.digitalGain);
++	context.activeState.headroom = towards(context.activeState.headroom, glide_.headroom);
++}
++
+ void Agc::process(IPAContext &context,
+ 		  [[maybe_unused]] const uint32_t frame,
+ 		  IPAFrameContext &frameContext,
+@@ -181,6 +203,12 @@ void Agc::process(IPAContext &context,
+ 
+ 		Histogram yHist({ histogram.begin() + blackLevelHistIdx, histogram.end() });
+ 
++		const auto previous = context.activeState.agc.automatic;
++		const double previousHeadroom = context.activeState.headroom;
++		const bool first = !measured_;
++		if (glide_.headroom)
++			context.activeState.headroom = glide_.headroom;
++
+ 		agc_.process(context.configuration.agc, context.activeState.agc, frameContext.agc, {{
+ 			.traits = AgcTraits(yHist, context.activeState.lensResponse.g()),
+ 			.yHist = yHist,
+@@ -188,7 +216,20 @@ void Agc::process(IPAContext &context,
+ 			.gain = frameContext.sensor.gain,
+ 		}}, metadata);
+ 		keepHighlights(context, frameContext, yHist);
++
++		auto &automatic = context.activeState.agc.automatic;
++		glide_ = { SwIspStats::kInterval, static_cast<double>(automatic.exposure),
++			   automatic.gain, automatic.digitalGain, context.activeState.headroom };
++		if (!first) {
++			automatic.exposure = previous.exposure;
++			automatic.gain = previous.gain;
++			automatic.digitalGain = previous.digitalGain;
++			context.activeState.headroom = previousHeadroom;
++		}
++		glide(context);
+ 	} else {
++		if (!hold)
++			glide(context);
+ 		agc_.process(context.configuration.agc, context.activeState.agc, frameContext.agc, {}, metadata);
+ 	}
+ }
+diff --git a/src/ipa/softisp/algorithms/agc.h b/src/ipa/softisp/algorithms/agc.h
+index e0e3aea..6a9c90e 100644
+--- a/src/ipa/softisp/algorithms/agc.h
++++ b/src/ipa/softisp/algorithms/agc.h
+@@ -43,8 +43,18 @@ private:
+ 	void keepHighlights(IPAContext &context, IPAFrameContext &frameContext,
+ 			    const Histogram &histogram);
+ 
++	void glide(IPAContext &context);
++
+ 	AgcAlgorithm agc_;
+ 	unsigned int measured_ = 0;
++	/* Where to be after so many more frames */
++	struct {
++		unsigned int frames = 0;
++		double exposure = 0;
++		double gain = 0;
++		double digitalGain = 0;
++		double headroom = 0;
++	} glide_;
+ 	/* By size of the sensor mode */
+ 	std::map<Size, double> sensitivities_;
+ };

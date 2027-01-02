@@ -1,0 +1,2945 @@
+radio-hal: let Android's settings and the modem decide
+
+- Network types: ask the modem what it supports and pass on the choice made in the settings.
+- Mobile data and roaming: follow Android's switches instead of an own lock for each SIM.
+- Report 5G next to a 4G cell, so that Android can show it.
+- IMS: SIM authentication, and the call servers the network names (P-CSCF, TLV 0x2E).
+
+diff --color -ruN a/crates/qmi/src/dms.rs b/crates/qmi/src/dms.rs
+--- a/crates/qmi/src/dms.rs
++++ b/crates/qmi/src/dms.rs
+@@ -7,13 +7,14 @@
+ //! values from libqmi's published API documentation.
+ 
+ use crate::service::typed_client;
+-use crate::{DecodeError, Error, Message, Sensitive, TlvWriter, Transport};
++use crate::{DecodeError, Error, LenPrefix, Message, Sensitive, TlvWriter, Transport};
+ use std::time::Duration;
+ 
+ /// Message ids.
+ pub mod msg {
+     /// Set Event Report request and the Event Report indication.
+     pub const EVENT_REPORT: u16 = 0x0001;
++    pub const GET_CAPABILITIES: u16 = 0x0020;
+     pub const GET_REVISION: u16 = 0x0023;
+     pub const GET_IDS: u16 = 0x0025;
+     pub const GET_OPERATING_MODE: u16 = 0x002d;
+@@ -46,6 +47,25 @@
+     }
+ }
+ 
++/// Radio interfaces (`QmiDmsRadioInterface`).
++pub mod radio_interface {
++    pub const GSM: u8 = 0x04;
++    pub const UMTS: u8 = 0x05;
++    pub const LTE: u8 = 0x08;
++    pub const TD_SCDMA: u8 = 0x09;
++    pub const NR5G: u8 = 0x0a;
++}
++
++/// Get Capabilities response: the list of [`radio_interface`]s in TLV 0x01,
++/// after the maximum rates (two u32) and the data and SIM capability.
++fn parse_radio_interfaces(m: &Message) -> Result<Vec<u8>, DecodeError> {
++    m.decode_tlv(0x01, |r| {
++        r.bytes(10)?;
++        r.var_array(LenPrefix::U8)
++    })?
++    .ok_or(DecodeError::MissingTlv(0x01))
++}
++
+ /// Get IDs response. Every id is [`Sensitive`]; absent TLVs are `None`.
+ #[derive(Debug, Clone, Default, PartialEq, Eq)]
+ pub struct DeviceIds {
+@@ -135,6 +155,12 @@
+ );
+ 
+ impl<T: Transport> Dms<T> {
++    /// The radio interfaces of the modem ([`radio_interface`]).
++    pub fn radio_interfaces(&mut self, timeout: Duration) -> Result<Vec<u8>, Error> {
++        let m = self.client.call(msg::GET_CAPABILITIES, &[], timeout)?;
++        Ok(parse_radio_interfaces(&m)?)
++    }
++
+     /// Firmware revision string (Get Revision, TLV 0x01). Not sensitive:
+     /// it names the modem firmware build.
+     pub fn revision(&mut self, timeout: Duration) -> Result<String, Error> {
+diff --color -ruN a/crates/qmi/src/nas.rs b/crates/qmi/src/nas.rs
+--- a/crates/qmi/src/nas.rs
++++ b/crates/qmi/src/nas.rs
+@@ -357,6 +357,27 @@
+     w.finish().expect("small fixed-size TLVs")
+ }
+ 
++/// Set System Selection Preference request that sets only the radio
++/// technologies the modem may use ([`rat_mode`] bits), until the modem
++/// restarts, like [`usage_request`].
++pub fn mode_request(modes: u16) -> Vec<u8> {
++    let mut w = TlvWriter::new();
++    w.put(0x11, &modes);
++    w.put(0x17, &change_duration::POWER_CYCLE);
++    w.finish().expect("small fixed-size TLVs")
++}
++
++/// Set System Selection Preference request that lets the modem choose the
++/// network itself (TLV 0x16: automatic; the network code is only read for
++/// manual selection), until the modem restarts, like [`usage_request`].
++pub fn automatic_selection_request() -> Vec<u8> {
++    let mut w = TlvWriter::new();
++    // Mode (u8), then the country and network codes (u16 each).
++    w.put_bytes(0x16, &[0; 5]);
++    w.put(0x17, &change_duration::POWER_CYCLE);
++    w.finish().expect("small fixed-size TLVs")
++}
++
+ /// The LTE part of a Get System Info response (or System Info
+ /// indication, same ids): service status and the registration reject the
+ /// modem keeps for the LTE cell. Cell location is left out.
+@@ -371,6 +392,10 @@
+     pub lte_voice: Option<bool>,
+     /// TLV 0x29: IMS voice over PS supported (network indication).
+     pub ims_voice: Option<bool>,
++    /// TLV 0x4e: the LTE cell offers 5G next to it (EN-DC).
++    pub nr5g_available: Option<bool>,
++    /// TLV 0x4f: the network doesn't let this phone use that.
++    pub dcnr_restricted: Option<bool>,
+ }
+ 
+ impl LteSystemInfo {
+@@ -397,6 +422,8 @@
+             .flatten(),
+             lte_voice: opt(m.get(0x21)),
+             ims_voice: opt(m.get(0x29)),
++            nr5g_available: opt(m.get(0x4e)),
++            dcnr_restricted: opt(m.get(0x4f)),
+         })
+     }
+ }
+@@ -892,6 +919,27 @@
+         Ok(())
+     }
+ 
++    /// Sets the allowed technologies until the modem restarts
++    /// ([`mode_request`]).
++    pub fn set_modes(&mut self, modes: u16, timeout: Duration) -> Result<(), Error> {
++        self.client.call(
++            msg::SET_SYSTEM_SELECTION_PREFERENCE,
++            &mode_request(modes),
++            timeout,
++        )?;
++        Ok(())
++    }
++
++    /// Lets the modem choose the network ([`automatic_selection_request`]).
++    pub fn set_automatic_selection(&mut self, timeout: Duration) -> Result<(), Error> {
++        self.client.call(
++            msg::SET_SYSTEM_SELECTION_PREFERENCE,
++            &automatic_selection_request(),
++            timeout,
++        )?;
++        Ok(())
++    }
++
+     pub fn lte_system_info(&mut self, timeout: Duration) -> Result<LteSystemInfo, Error> {
+         let m = self.client.call(msg::GET_SYSTEM_INFO, &[], timeout)?;
+         Ok(LteSystemInfo::parse(&m)?)
+@@ -1290,7 +1338,7 @@
+         v19.extend_from_slice(&[1, 0x78, 0x56]);
+         let mut tlvs = vec![0x14, 3, 0, 1, 1, 0, 0x19, v19.len() as u8, 0];
+         tlvs.extend_from_slice(&v19);
+-        tlvs.extend_from_slice(&[0x21, 1, 0, 0, 0x29, 1, 0, 0]);
++        tlvs.extend_from_slice(&[0x21, 1, 0, 0, 0x29, 1, 0, 0, 0x4e, 1, 0, 1, 0x4f, 1, 0, 0]);
+         let mock = service(vec![(msg::GET_SYSTEM_INFO, tlvs, vec![])]);
+         let mut nas = Nas::new(Client::new(&mock, SERVER));
+         let si = nas.lte_system_info(T).unwrap();
+@@ -1301,6 +1349,8 @@
+                 reject: Some((service_domain::PS, 15)),
+                 lte_voice: Some(false),
+                 ims_voice: Some(false),
++                nr5g_available: Some(true),
++                dcnr_restricted: Some(false),
+             }
+         );
+         // Reject info not valid.
+diff --color -ruN a/crates/qmi/src/wds.rs b/crates/qmi/src/wds.rs
+--- a/crates/qmi/src/wds.rs
++++ b/crates/qmi/src/wds.rs
+@@ -24,6 +24,8 @@
+     pub const STOP_NETWORK: u16 = 0x0021;
+     /// Indication.
+     pub const PACKET_SERVICE_STATUS: u16 = 0x0022;
++    pub const GET_PROFILE_LIST: u16 = 0x002a;
++    pub const GET_PROFILE_SETTINGS: u16 = 0x002b;
+     pub const GET_CURRENT_SETTINGS: u16 = 0x002d;
+     pub const SET_IP_FAMILY: u16 = 0x004d;
+     pub const BIND_MUX_DATA_PORT: u16 = 0x00a2;
+@@ -140,6 +142,9 @@
+     pub password: &'a str,
+     /// TLV 0x19, one of [`ip_family`].
+     pub ip_family: Option<u8>,
++    /// TLV 0x31: the 3GPP profile to start from. The other fields, when
++    /// sent, take precedence over the profile's.
++    pub profile_3gpp: Option<u8>,
+ }
+ 
+ impl std::fmt::Debug for StartNetwork<'_> {
+@@ -148,6 +153,7 @@
+             .field("apn", &self.apn)
+             .field("auth", &self.auth)
+             .field("ip_family", &self.ip_family)
++            .field("profile_3gpp", &self.profile_3gpp)
+             .finish_non_exhaustive()
+     }
+ }
+@@ -174,6 +180,9 @@
+         if let Some(f) = self.ip_family {
+             w.put(0x19, &f);
+         }
++        if let Some(p) = self.profile_3gpp {
++            w.put(0x31, &p);
++        }
+         w.finish()
+     }
+ }
+@@ -228,6 +237,64 @@
+         .expect("four bytes")
+ }
+ 
++/// Profile type of [`Profile`] requests: 3GPP.
++const PROFILE_3GPP: u8 = 0;
++
++/// Get Profile List request for the 3GPP profiles.
++pub fn get_profile_list_request() -> Vec<u8> {
++    TlvWriter::new()
++        .put(0x10, &PROFILE_3GPP)
++        .finish()
++        .expect("one byte")
++}
++
++/// Get Profile Settings request for the 3GPP profile `index`.
++pub fn get_profile_settings_request(index: u8) -> Vec<u8> {
++    TlvWriter::new()
++        .put(0x01, &u16::from_le_bytes([PROFILE_3GPP, index]))
++        .finish()
++        .expect("two bytes")
++}
++
++/// The indexes of a Get Profile List response (TLV 0x01: a count, then
++/// type, index and a name with a one-byte length for each).
++pub fn parse_profile_list(m: &Message) -> Result<Vec<u8>, DecodeError> {
++    Ok(m.decode_tlv(0x01, |r| {
++        let n: u8 = r.read()?;
++        let mut v = Vec::new();
++        for _ in 0..n {
++            let (kind, index, name): (u8, u8, u8) = (r.read()?, r.read()?, r.read()?);
++            r.bytes(name.into())?;
++            if kind == PROFILE_3GPP {
++                v.push(index);
++            }
++        }
++        Ok(v)
++    })?
++    .unwrap_or_default())
++}
++
++/// The parts of a 3GPP profile that decide whether a call can use it.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Profile {
++    pub index: u8,
++    /// TLV 0x14.
++    pub apn: String,
++    /// TLV 0x1F: a call from this profile asks the network for the P-CSCF
++    /// servers (in the protocol configuration options).
++    pub pcscf_using_pco: bool,
++}
++
++impl Profile {
++    pub fn parse(index: u8, m: &Message) -> Result<Self, DecodeError> {
++        Ok(Profile {
++            index,
++            apn: m.get_str(0x14)?.unwrap_or_default(),
++            pcscf_using_pco: m.get::<u8>(0x1f)?.is_some_and(|v| v != 0),
++        })
++    }
++}
++
+ /// The settings this crate asks Get Current Settings for.
+ pub const CURRENT_SETTINGS_MASK: u32 = settings::PDP_TYPE
+     | settings::DNS_ADDRESS
+@@ -273,6 +340,10 @@
+     pub ipv6_dns: Vec<Ipv6Addr>,
+     /// TLV 0x23 (IPv4 P-CSCF servers).
+     pub pcscf_v4: Vec<Ipv4Addr>,
++    /// TLV 0x2E (IPv6 P-CSCF servers): a count, then the addresses. Not in
++    /// libqmi; seen on SM8475 firmware with a call from a profile that
++    /// asks for the servers.
++    pub pcscf_v6: Vec<Ipv6Addr>,
+     /// TLV 0x29.
+     pub mtu: Option<u32>,
+     /// TLV 0x2B, one of [`ip_family`].
+@@ -318,6 +389,12 @@
+                 (0..n).map(|_| v4(r)).collect::<Result<Vec<_>, _>>()
+             })?
+             .unwrap_or_default();
++        let pcscf_v6 = m
++            .decode_tlv(0x2e, |r| {
++                let n: u8 = r.read()?;
++                (0..n).map(|_| v6(r)).collect::<Result<Vec<_>, _>>()
++            })?
++            .unwrap_or_default();
+         Ok(CurrentSettings {
+             ipv4_address: m.decode_tlv(0x1e, v4)?,
+             ipv4_gateway: m.decode_tlv(0x20, v4)?,
+@@ -327,6 +404,7 @@
+             ipv6_gateway: m.decode_tlv(0x26, v6_prefixed)?,
+             ipv6_dns,
+             pcscf_v4,
++            pcscf_v6,
+             mtu: m.get(0x29)?,
+             ip_family: m.get(0x2b)?,
+         })
+@@ -401,6 +479,26 @@
+         Ok(StartResult::parse(&m?)?)
+     }
+ 
++    /// The first 3GPP profile for `apn` (names compare without case) that
++    /// asks the network for the P-CSCF servers. Reads only. A profile the
++    /// modem doesn't return is skipped.
++    pub fn pcscf_profile(&mut self, apn: &str, timeout: Duration) -> Result<Option<u8>, Error> {
++        let list = self
++            .client
++            .call(msg::GET_PROFILE_LIST, &get_profile_list_request(), timeout)?;
++        for index in parse_profile_list(&list)? {
++            let req = get_profile_settings_request(index);
++            let Ok(m) = self.client.call(msg::GET_PROFILE_SETTINGS, &req, timeout) else {
++                continue;
++            };
++            let p = Profile::parse(index, &m)?;
++            if p.pcscf_using_pco && p.apn.eq_ignore_ascii_case(apn) {
++                return Ok(Some(index));
++            }
++        }
++        Ok(None)
++    }
++
+     pub fn stop_network(&mut self, handle: u32, timeout: Duration) -> Result<(), Error> {
+         self.client
+             .call(msg::STOP_NETWORK, &stop_network_request(handle), timeout)?;
+@@ -420,7 +518,9 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::message::Header;
+     use crate::service::testutil::*;
++    use crate::transport::mock::Mock;
+     use crate::{Client, MessageType, ResponseResult};
+ 
+     #[test]
+@@ -450,6 +550,7 @@
+             username: "u",
+             password: "pw",
+             ip_family: Some(ip_family::IPV4),
++            profile_3gpp: Some(2),
+         };
+         assert_eq!(
+             req.encode().unwrap(),
+@@ -460,6 +561,7 @@
+                 &[0x17, 1, 0, b'u'],
+                 &[0x18, 2, 0, b'p', b'w'],
+                 &[0x19, 1, 0, 4],
++                &[0x31, 1, 0, 2],
+             ]
+             .concat()
+         );
+@@ -533,6 +635,10 @@
+         v.extend_from_slice(&d6);
+         v.extend_from_slice(&[0x29, 4, 0, 0xdc, 0x05, 0, 0]);
+         v.extend_from_slice(&[0x2b, 1, 0, 4]);
++        v.extend_from_slice(&[0x2e, 33, 0, 2]);
++        for a in ["2001:db8::60", "2001:db8::61"] {
++            v.extend_from_slice(&a.parse::<Ipv6Addr>().unwrap().octets());
++        }
+         v
+     }
+ 
+@@ -553,6 +659,10 @@
+         );
+         assert_eq!(s.pcscf_v4, vec![Ipv4Addr::new(192, 0, 2, 99)]);
+         assert_eq!(
++            s.pcscf_v6,
++            ["2001:db8::60", "2001:db8::61"].map(|a| a.parse::<Ipv6Addr>().unwrap())
++        );
++        assert_eq!(
+             s.ipv6_address,
+             Some(Ipv6Prefixed {
+                 addr: "2001:db8::10".parse().unwrap(),
+@@ -598,6 +708,64 @@
+     }
+ 
+     #[test]
++    fn empty_ipv6_pcscf_list() {
++        let m = parsed(
++            MessageType::Response,
++            msg::GET_CURRENT_SETTINGS,
++            &[0x2e, 1, 0, 0],
++        );
++        assert!(CurrentSettings::parse(&m).unwrap().pcscf_v6.is_empty());
++        // A count without its addresses is refused.
++        let m = parsed(
++            MessageType::Response,
++            msg::GET_CURRENT_SETTINGS,
++            &[0x2e, 1, 0, 1],
++        );
++        assert!(CurrentSettings::parse(&m).is_err());
++    }
++
++    #[test]
++    fn finds_the_profile_that_asks_for_servers() {
++        // Profiles 1 "a" and 2 (no name) are 3GPP, 9 is 3GPP2.
++        let list = vec![0x01, 11, 0, 3, 0, 1, 1, b'a', 0, 2, 0, 1, 9, 0];
++        let settings = |apn: &str, pco: u8| {
++            let mut v = vec![0x14, apn.len() as u8, 0];
++            v.extend_from_slice(apn.as_bytes());
++            v.extend_from_slice(&[0x1f, 1, 0, pco]);
++            v
++        };
++        // Answers Get Profile Settings by the index asked for.
++        let modem = |one: Vec<u8>, two: Vec<u8>| {
++            let list = list.clone();
++            let mock = Mock::default();
++            mock.respond_with(move |_, req| {
++                let h = Header::decode(req).unwrap();
++                let tlvs = match (h.msg_id, req.last()) {
++                    (msg::GET_PROFILE_LIST, _) => &list,
++                    (msg::GET_PROFILE_SETTINGS, Some(1)) => &one,
++                    (msg::GET_PROFILE_SETTINGS, Some(2)) => &two,
++                    r => panic!("unexpected request {r:?}"),
++                };
++                vec![(SERVER, response(h.txn_id, h.msg_id, tlvs))]
++            });
++            mock
++        };
++        let find = |mock: &Mock| {
++            Wds::new(Client::new(mock, SERVER))
++                .pcscf_profile("ims", T)
++                .unwrap()
++        };
++        // Profile 1 has the name but doesn't ask for the servers.
++        let mock = modem(settings("ims", 0), settings("IMS", 1));
++        assert_eq!(find(&mock), Some(2));
++        assert_eq!(
++            sent_payload(&mock, 2),
++            (msg::GET_PROFILE_SETTINGS, vec![0x01, 2, 0, 0, 2])
++        );
++        assert_eq!(find(&modem(settings("internet", 1), vec![])), None);
++    }
++
++    #[test]
+     fn client_calls() {
+         let mock = service(vec![
+             (msg::BIND_MUX_DATA_PORT, vec![], vec![]),
+diff --color -ruN a/crates/ril-core/src/channel.rs b/crates/ril-core/src/channel.rs
+--- a/crates/ril-core/src/channel.rs
++++ b/crates/ril-core/src/channel.rs
+@@ -186,6 +186,79 @@
+     }
+ }
+ 
++/// The AUTHENTICATE command for `requestIccSimAuthentication` (3GPP TS
++/// 31.102 section 7.1.2, TS 31.103 for the ISIM) on logical channel
++/// `channel`: `context` is its P2, `data_b64` the challenge in Base64.
++pub fn auth_command(channel: i32, context: i32, data_b64: &str) -> Result<SimApdu, i32> {
++    let bad = radio_error::INVALID_ARGUMENTS;
++    u8::try_from(context).map_err(|_| bad)?;
++    let data = base64_decode(data_b64).ok_or(bad)?;
++    if data.is_empty() || data.len() > 255 {
++        return Err(bad);
++    }
++    Ok(SimApdu {
++        session_id: channel,
++        cla: 0x00,
++        instruction: 0x88,
++        p1: 0,
++        p2: context,
++        p3: data.len() as i32,
++        data: Sensitive::new(hex_upper(&data)),
++    })
++}
++
++/// The `requestIccSimAuthentication` answer: Android wants the card's data
++/// in Base64 here, not in hex as for the other card commands.
++pub fn auth_result(r: &IccIoResult) -> Result<IccIoResult, i32> {
++    let data = parse_hex(r.sim_response.expose()).ok_or(radio_error::INTERNAL_ERR)?;
++    Ok(IccIoResult {
++        sw1: r.sw1,
++        sw2: r.sw2,
++        sim_response: Sensitive::new(base64_encode(&data)),
++    })
++}
++
++const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++
++fn base64_encode(data: &[u8]) -> String {
++    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
++    for c in data.chunks(3) {
++        let v = c.iter().fold(0u32, |v, b| v << 8 | *b as u32) << (8 * (3 - c.len()));
++        for i in 0..4 {
++            s.push(if i <= c.len() {
++                BASE64[(v >> (18 - 6 * i) & 63) as usize] as char
++            } else {
++                '='
++            });
++        }
++    }
++    s
++}
++
++/// Standard Base64 (RFC 4648 section 4). Line ends are skipped, because
++/// Android's default encoder adds one.
++fn base64_decode(s: &str) -> Option<Vec<u8>> {
++    let mut b: Vec<u8> = s.bytes().filter(|c| !matches!(c, b'\n' | b'\r')).collect();
++    if b.len() % 4 != 0 {
++        return None;
++    }
++    for _ in 0..2 {
++        if b.last() == Some(&b'=') {
++            b.pop();
++        }
++    }
++    let mut out = Vec::with_capacity(b.len() * 3 / 4);
++    for c in b.chunks(4) {
++        let mut v = 0u32;
++        for x in c {
++            v = v << 6 | BASE64.iter().position(|y| y == x)? as u32;
++        }
++        v <<= 6 * (4 - c.len());
++        out.extend_from_slice(&v.to_be_bytes()[1..c.len()]);
++    }
++    Some(out)
++}
++
+ /// An `IccIoResult` from a response APDU's data and status words.
+ pub fn icc_io_result(data: &[u8], sw1: u8, sw2: u8) -> IccIoResult {
+     IccIoResult {
+@@ -266,6 +339,47 @@
+     }
+ 
+     #[test]
++    fn base64() {
++        // RFC 4648 section 10.
++        for (plain, b64) in [
++            ("", ""),
++            ("f", "Zg=="),
++            ("fo", "Zm8="),
++            ("foo", "Zm9v"),
++            ("foob", "Zm9vYg=="),
++            ("fooba", "Zm9vYmE="),
++            ("foobar", "Zm9vYmFy"),
++        ] {
++            assert_eq!(base64_encode(plain.as_bytes()), b64);
++            assert_eq!(base64_decode(b64).unwrap(), plain.as_bytes());
++        }
++        assert_eq!(base64_decode("Zm9v\n").unwrap(), b"foo");
++        for bad in ["Zg", "Zg=", "Z===", "Zm9*", "=m9v", "Zg==Zg=="] {
++            assert_eq!(base64_decode(bad), None, "{bad}");
++        }
++    }
++
++    #[test]
++    fn authenticate() {
++        // RAND and AUTN, each with its length in front.
++        let mut challenge = vec![0x10; 17];
++        challenge.extend_from_slice(&[0x10; 17]);
++        let a = auth_command(2, 0x81, &base64_encode(&challenge)).unwrap();
++        let mut want = vec![0x02, 0x88, 0x00, 0x81, 34];
++        want.extend_from_slice(&challenge);
++        assert_eq!(command_apdu(&a, 2).unwrap().expose(), &want);
++        for (context, data) in [(0x100, "Zm9v"), (-1, "Zm9v"), (0x81, ""), (0x81, "?")] {
++            assert_eq!(
++                auth_command(1, context, data).unwrap_err(),
++                radio_error::INVALID_ARGUMENTS
++            );
++        }
++        let r = auth_result(&icc_io_result(b"foob", 0x90, 0x00)).unwrap();
++        assert_eq!((r.sw1, r.sw2), (0x90, 0));
++        assert_eq!(r.sim_response.expose(), "Zm9vYg==");
++    }
++
++    #[test]
+     fn close() {
+         assert_eq!(
+             close_request(0, 3).unwrap(),
+diff --color -ruN a/crates/ril-core/src/data.rs b/crates/ril-core/src/data.rs
+--- a/crates/ril-core/src/data.rs
++++ b/crates/ril-core/src/data.rs
+@@ -217,6 +217,8 @@
+     pub password: Sensitive<String>,
+     pub mtu_v4: i32,
+     pub mtu_v6: i32,
++    /// The APN types include IMS: the call needs the P-CSCF servers.
++    pub ims: bool,
+ }
+ 
+ /// What to start for a profile: one WDS call per IP family, as
+@@ -353,6 +355,7 @@
+             }
+         }
+         r.pcscf.extend(s.pcscf_v4.iter().map(|a| a.to_string()));
++        r.pcscf.extend(s.pcscf_v6.iter().map(|a| a.to_string()));
+     }
+     r.protocol = match (v4, v6) {
+         (true, true) => protocol::IPV4V6,
+diff --color -ruN a/daemons/radio-hal/README.md b/daemons/radio-hal/README.md
+--- a/daemons/radio-hal/README.md
++++ b/daemons/radio-hal/README.md
+@@ -15,7 +15,7 @@
+ | `IRadioConfig/default` | `getSimSlotsStatus` (card state, ICCID), `getPhoneCapability` (1 modem, 1 data, 1 voice), `getNumOfLiveModems` 1, `getHalDeviceCapabilities` (full set); `simSlotsStatusChanged` |
+ | `IRadioModem/slot1` | `getBasebandVersion` (DMS revision), `getImei`, `setRadioPower` and `requestShutdown` (DMS operating mode), `getRadioCapability`, `getModemStackStatus`; `rilConnected`, `radioStateChanged` |
+ | `IRadioSim/slot1` | `getIccCardStatus`, `iccIoForApp` (reads), `getImsiForApp`, PIN/PUK supply and change, `getFacilityLockForApp("SC")` from the card status, `setFacilityLockForApp("SC")`, logical channels and APDUs (basic and logical), `areUiccApplicationsEnabled`; `simStatusChanged`. Activates the primary GW provisioning session on the USIM when the modem leaves it `DETECTED` with no GW session (doha's modem does) |
+-| `IRadioNetwork/slot1` | voice and data registration, `getOperator`, `getSignalStrength`, `setSignalStrengthReportingCriteria` (GERAN RSSI, EUTRAN RSRP/RSRQ to NAS thresholds), `getVoiceRadioTechnology`, `getNetworkSelectionMode` (automatic), `getAllowedNetworkTypesBitmap`, `get`/`setUsageSetting` (NAS System Selection Preference usage, set until the modem restarts); `networkStateChanged`, `currentSignalStrength` |
++| `IRadioNetwork/slot1` | voice and data registration, `getOperator`, `getCellInfoList` and `cellInfoList` (the serving cell only, at the rate of `setCellInfoListRate`), `getSignalStrength`, `setSignalStrengthReportingCriteria` (GERAN RSSI, EUTRAN RSRP/RSRQ to NAS thresholds), `getVoiceRadioTechnology`, `getNetworkSelectionMode`, `setNetworkSelectionModeAutomatic` (NAS System Selection Preference, until the modem restarts), `getAllowedNetworkTypesBitmap`, `get`/`setUsageSetting` (NAS System Selection Preference usage, set until the modem restarts); `networkStateChanged`, `currentSignalStrength` |
+ | `IRadioData/slot1` | `setupDataCall`, `deactivateDataCall`, `getDataCallList`, `dataCallListChanged` over WDS and rmnet links (#229, see "Mobile data"). `setUserDataEnabled`: **no data call while the switch is off**, see there. `setDataProfile`, `setInitialAttachApn` (kept, not written to the modem), `setDataAllowed`: `NONE`. Throttling, keepalive, PDU session ids, slicing, handover: `REQUEST_NOT_SUPPORTED`. |
+ | `IRadioMessaging/slot1` | GSM SMS over WMS (#228): `sendSms`/`sendSmsExpectMore` (Raw Send, SMSC field + TPDU; message ref and TS 27.005 cause back; temporary network failures answer `SMS_SEND_FAIL_RETRY`), `acknowledgeLastIncomingGsmSms` (Send Ack), `getSmscAddress`/`setSmscAddress`, `set`/`getGsmBroadcastConfig` and `setGsmBroadcastActivation` (sent to WMS; a modem refusal is logged and answered `NONE`), `reportSmsMemoryStatus` (`NONE`, the ack cause carries it); `newSms`, `newSmsStatusReport`, `newSmsOnSim`. CDMA and IMS SMS, SIM SMS write/delete: `REQUEST_NOT_SUPPORTED`. |
+ | `IRadioVoice/slot1` | CS calls over QMI Voice (doha_android#267): `dial` (CLIR as `#31#`/`*31#` prefix), `acceptCall`, `rejectCall`, `hangup` (`gsmIndex` is the modem's call id), `hangupWaitingOrBackground` (how Android rejects a ringing call), `hangupForegroundResumeBackground` (radio off during a call; a held call isn't resumed), `getCurrentCalls`, `sendDtmf`/`startDtmf`/`stopDtmf`/`sendBurstDtmf`; `callStateChanged` from the All Call Status indication. `emergencyDial` (see Emergency calls below). No conference, hold/switch, call waiting or forwarding, USSD (all `REQUEST_NOT_SUPPORTED`); `getLastCallFailCause` (Android then assumes normal clearing) and `setMute` (its result is ignored; muting is the audio HAL's) unsupported too. Host-tested against a mock modem only: not run on the phone, and call audio is a separate ticket (#240). |
+@@ -77,84 +77,20 @@
+ **When data is allowed.** `setupDataCall` starts nothing, and sends no QMI
+ or netlink request, unless all of this holds (`Data::gate`):
+ 
+-1. `persist.vendor.radio.open.data` is `1`. The product must set it in its
+-   vendor `build.prop`; unset or unreadable is closed. As root,
+-   `setprop persist.vendor.radio.open.data 0` keeps data off whatever
+-   Android says, also after a reboot, until it is set to `1` again (or
+-   `/data` is wiped). The earlier `vendor.radio.open.data` is not read.
++1. `persist.vendor.radio.open.data` isn't `0`. As root, `setprop
++   persist.vendor.radio.open.data 0` keeps data off whatever Android says,
++   also after a reboot.
+ 2. Android said with `setUserDataEnabled` that the mobile data switch is
+    on. Android lets some requests through with the switch off: APN types
+    the carrier doesn't meter (IMS, XCAP, CBS, ...), restricted requests,
+    SUPL during an emergency call, emergency APNs, and MMS if the user
+-   allowed that. They are refused here: with the switch off no data call
+-   exists at all. AIDL calls `setUserDataEnabled` informational and says
+-   setups must not be blocked on it, so this deviates on purpose, and IMS
+-   (VoLTE), if it is ever added, needs an exception here.
+-3. The switch was turned on with this SIM in. A phone with one SIM slot
+-   has one switch for every SIM (`GlobalSettingsHelper`), so a SIM put in
+-   later would start using data by itself. Turning the switch on stores 32 bits of a hash of the ICCID in
+-   `persist.vendor.radio.open.data_sim`; after a reboot, modem restart or
+-   service crash data works again for that SIM only. With another SIM the
+-   switch has to be seen on, then off, then on, all with that SIM in: if
+-   it shows on, turn it off and on; if it was off (also after a wipe),
+-   turn it on, off and on. If it was already on when setup ended, that on
+-   may have been reported too early to count, and it takes off, on, off, on.
+-   The same holds after an update from a version without this.
+-
+-   The stored value is not a secret: with the issuer known, trying the
+-   possible ICCIDs leaves a short list, and it shows that two reports come from
+-   the same SIM. Remove `persist.vendor.radio.open.data_sim` from a bug
+-   report (`getprop` output) before sharing it.
+-
+-   Off then on isn't enough, because Android reports that by itself too:
+-   at the end of the setup wizard (until then it reports
+-   `device_provisioning_mobile_data`, off by default, then the setting,
+-   which an earlier SIM may have left on), or on a phone with a setting per
+-   SIM when the subscription becomes known.
+-
+-   Before setup is finished Android can even report on, off, on after a
+-   single `svc data enable`: the new setting, then the provisioning value
+-   at its next report, then the setting when setup ends. So reports don't
+-   count until `vendor.radio.open.setup_finished` is `1`; unset or unreadable
+-   counts as not finished. `radio-hal-open.rc` copies it from
+-   `persist.sys.device_provisioned`, which system_server sets when setup is
+-   finished and which SELinux hides from vendor services. The product's
+-   policy must let `vendor_init` set the copy and the service read it. From
+-   then on Android's own reports change at most once per SIM load.
+-
+-   **Explicit approval (doha_android#306).** Instead of off, on, off, on, a
+-   person can approve the SIM that is in: whatever shows the dialog writes
+-   that SIM's id (`sim_id`, 8 hex digits) to `vendor.radio.open.approve_sim`.
+-   The service publishes the id of a SIM that waits for this in
+-   `vendor.radio.open.approval_needed` (set when it refuses a setup for
+-   "other SIM", empty otherwise). The approval counts only if setup is
+-   finished, the value is the id of the SIM that is in, and Android's switch
+-   is on; it never turns anything on, and nothing here approves by itself.
+-   It is used up (cleared) when it counts and whenever the SIM is removed,
+-   replaced or unreadable, so an old approval can't allow a SIM later. It is
+-   also void if it was written while the switch was off or setup unfinished:
+-   the service clears the property whenever Android reports the switch off
+-   or turning on (or setup unfinished when it looks), so the approval must
+-   be written after the switch is on. If a clear fails (the property can't
+-   be written), no approval counts until a clear works. The id is a 32-bit
+-   hash of the ICCID: an approval proves the same hash, a collision between
+-   two SIMs is negligible.
+-   **Writer procedure:** (1) turn the switch on (`svc data enable`); data
+-   stays refused and `approval_needed` is published; (2) read
+-   `approval_needed` again (the first ICCID read after a SIM change clears
+-   an approval written earlier) and write that value to `approve_sim`;
+-   (3) ask Android to try again without turning the switch off (a second
+-   `svc data enable`, or Android's own report or retry); it is looked at at
+-   `setUserDataEnabled` and `setupDataCall` (a refusal for another SIM gives
+-   Android no retry time). Switching off and on after the write voids it.
+-   The off, on, off, on route stays as well.
+-
+-   What was seen is forgotten when the SIM is removed, replaced, unreadable
+-   or loaded again, at a modem restart, and when Android's phone process or
+-   this service restarts (`data::Choice`). What this can't tell from
+-   someone's choice: `device_provisioned` or
+-   `device_provisioning_mobile_data` changed over adb after setup was
+-   finished once (the property stays `1`), and apps that may set the switch.
++   allowed that. They are refused here. AIDL calls `setUserDataEnabled`
++   informational and says setups must not be blocked on it, so this
++   deviates on purpose, and IMS (VoLTE), if it is ever added, needs an
++   exception here.
++3. When roaming, Android allows data roaming (`roamingAllowed` of
++   `setupDataCall`, `setUserDataRoamingEnabled`). As on other phones with one
++   SIM slot, the switch and this setting are the same for every SIM.
+ 4. The modem confirmed UIM Register Events for card status changes, and
+    the card status was read after that; otherwise a SIM swap would go
+    unnoticed. A failure, timeout or smaller mask is logged and tried again
+@@ -235,8 +171,7 @@
+ 
+ | Property | Default | |
+ |---|---|---|
+-| `persist.vendor.radio.open.data` | unset (off) | `1`: the mobile data switch decides; anything else: no data calls |
+-| `persist.vendor.radio.open.data_sim` | unset | written by the service: the SIM the switch was turned on for (remove it from shared bug reports) |
++| `persist.vendor.radio.open.data` | unset | `0`: no data calls; anything else: Android's settings decide |
+ | `persist.vendor.radio.open.data_ep` | `4,1` | data endpoint `<type>,<interface>` for DPM, WDA and Bind Mux Data Port (4 = EMBEDDED). `4,1` is what the stock daemon used on the 4.14 kernel (netmgrd layer-2 doc, #121); the modem accepts it on mainline too |
+ | `persist.vendor.radio.open.data_dev` | `rmnet_ipa0` | modem netdev the rmnet links go on (#197) |
+ 
+diff --color -ruN a/daemons/radio-hal/src/data.rs b/daemons/radio-hal/src/data.rs
+--- a/daemons/radio-hal/src/data.rs
++++ b/daemons/radio-hal/src/data.rs
+@@ -15,24 +15,16 @@
+ //! puts the addresses and MTU on the link, netd the routes ([`crate::rmnet`]); `dataCallListChanged` reports calls the
+ //! network ended.
+ //!
+-//! **Gate** ([`Data::gate`]): no call is started, and no QMI or netlink
+-//! request is sent for one, unless all of this holds:
++//! **Gate** ([`Data::gate`]): Android decides about mobile data, by its
++//! switch and the roaming setting. The same is checked here once more, as any
++//! packet may cost money: no call is started, and no QMI or netlink request
++//! is sent for one, unless all of this holds:
+ //!
+-//! 1. [`GATE_PROP`] is `1`. The image sets it; unset or unreadable is
+-//!    closed, and `0` keeps mobile data off across reboots.
+-//! 2. Android said (`setUserDataEnabled`) that the mobile data switch is
+-//!    on. Android itself lets some requests through with the switch off
+-//!    (IMS, XCAP and other APNs the carrier doesn't meter, restricted
+-//!    requests, SUPL during an emergency call, emergency APNs, MMS if
+-//!    allowed); here they are refused, as any packet may cost money. AIDL
+-//!    calls the method informational and says not to block on it: a
+-//!    deliberate deviation (doha_android#229).
+-//! 3. The switch was turned on with this SIM in ([`SIM_PROP`]). On a
+-//!    single SIM phone Android keeps one switch for all SIMs, so a SIM
+-//!    put in later would otherwise start using data by itself. Android's
+-//!    reports don't say who changed the switch; [`Choice`] tells.
+-//! 4. The modem confirmed that it reports card events, so that a swap is
+-//!    noticed ([`Closed::NoCardEvents`]).
++//! 1. Android said (`setUserDataEnabled`) that the mobile data switch is on.
++//! 2. When roaming, Android said that data roaming is allowed.
++//! 3. A SIM is in and the modem confirmed that it reports card events, so
++//!    that a swap is noticed ([`Closed::NoCardEvents`]).
++//! 4. [`OFF_PROP`] isn't `0`.
+ //!
+ //! At each setup the ICCID is read again first, in case a swap was missed.
+ //!
+@@ -52,27 +44,8 @@
+ use std::sync::{Arc, Mutex, MutexGuard};
+ use std::time::{Duration, Instant};
+ 
+-/// `1` (set by the image's build.prop) allows calls while Android's switch
+-/// is on; anything else, also unset or unreadable, refuses them all.
+-pub const GATE_PROP: &str = "persist.vendor.radio.open.data";
+-/// [`sim_id`] of the SIM the mobile data switch was last turned on for;
+-/// written by this service.
+-pub const SIM_PROP: &str = "persist.vendor.radio.open.data_sim";
+-/// Written by this service: [`sim_id`] of the SIM that is in while the
+-/// switch is on but data isn't allowed for it yet (an approval is
+-/// pending); empty otherwise. Whatever shows an approval dialog reads it.
+-pub const NEEDED_PROP: &str = "vendor.radio.open.approval_needed";
+-/// A person's explicit approval of mobile data for one SIM: the dialog
+-/// writes the [`sim_id`] it was shown for. Only for that SIM, only while it
+-/// stays in (cleared at any SIM change), and used up once it counts. SELinux
+-/// decides who may write it; the service doesn't, and never approves by
+-/// itself.
+-pub const APPROVE_PROP: &str = "vendor.radio.open.approve_sim";
+-/// `1` once Android's setup is finished. radio-hal-open.rc copies it from
+-/// `persist.sys.device_provisioned`, which system_server sets from
+-/// `device_provisioned`, for good (until `/data` is wiped); SELinux keeps
+-/// vendor services from reading that one.
+-pub const PROVISIONED_PROP: &str = "vendor.radio.open.setup_finished";
++/// `0` refuses all calls, for tests with a SIM that must not use data.
++pub const OFF_PROP: &str = "persist.vendor.radio.open.data";
+ /// How often the gate is looked at while a call is up. Also the time
+ /// Android gets to end its calls itself after the switch went off.
+ pub const GATE_POLL: Duration = Duration::from_secs(2);
+@@ -139,17 +112,17 @@
+ /// Why the gate is closed.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum Closed {
+-    /// [`GATE_PROP`] isn't `1`.
++    /// [`OFF_PROP`] is `0`.
+     Property,
+     /// Android hasn't told the state of its switch since the start.
+     NotTold,
+     /// The mobile data switch is off.
+     SwitchOff,
+-    /// No SIM, or its ICCID isn't read yet.
++    /// No SIM, or its ICCID isn't read yet. Also for calls of another SIM
++    /// than the one that is in.
+     NoSim,
+-    /// The switch was turned on for another SIM (or never with this
+-    /// service).
+-    OtherSim,
++    /// Roaming, and Android doesn't allow data then.
++    Roaming,
+     /// The modem hasn't confirmed that it reports card events: this may be
+     /// another SIM than the one read last.
+     NoCardEvents,
+@@ -161,7 +134,7 @@
+     /// (-1) do: a time given here would also hold back that attempt.
+     pub fn retry_ms(self) -> i64 {
+         match self {
+-            Closed::SwitchOff | Closed::OtherSim => -1,
++            Closed::SwitchOff | Closed::Roaming => -1,
+             Closed::Property | Closed::NotTold | Closed::NoSim | Closed::NoCardEvents => {
+                 GATE_RETRY_MS
+             }
+@@ -172,13 +145,11 @@
+ impl fmt::Display for Closed {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         match self {
+-            Closed::Property => write!(f, "{GATE_PROP} is not 1 (or can't be read)"),
++            Closed::Property => write!(f, "{OFF_PROP} is 0"),
+             Closed::NotTold => f.write_str("Android hasn't said that mobile data is on"),
+             Closed::SwitchOff => f.write_str("the mobile data switch is off"),
+-            Closed::NoSim => f.write_str("no SIM, or its ICCID is not read yet"),
+-            Closed::OtherSim => f.write_str(
+-                "the mobile data switch was not turned on for this SIM; turn it off and on again (twice if once isn't enough)",
+-            ),
++            Closed::NoSim => f.write_str("no SIM, another one, or its ICCID is not read yet"),
++            Closed::Roaming => f.write_str("roaming, and data roaming is off"),
+             Closed::NoCardEvents => f.write_str(
+                 "the modem doesn't report card events (yet), a SIM swap would be missed",
+             ),
+@@ -186,54 +157,6 @@
+     }
+ }
+ 
+-/// What was reported of the switch since the SIM that is in was identified,
+-/// to tell someone's choice for this SIM from Android's own reports.
+-///
+-/// Android's `DataSettingsManager` (Android 17) reports the switch when it
+-/// starts, when the data service binds, at SIM_LOADED, when device
+-/// provisioning changes, and when the setting is changed. It reports the
+-/// setting of the phone's current subscription, or before the setup wizard
+-/// is done `device_provisioning_mobile_data` (off by default) instead. So
+-/// off then on also comes from Android alone, with nobody touching the
+-/// switch: at the end of the setup wizard, with the setting left on by
+-/// another SIM; and on a phone with a setting per SIM, when the value
+-/// before a SIM was loaded isn't the one after it.
+-///
+-/// Only on, off, on counts therefore, and only what is reported after setup
+-/// is finished ([`PROVISIONED_PROP`]). Before that a single `svc data
+-/// enable` gives on, off, on: the new setting, then the provisioning value
+-/// at the next report (SIM_LOADED, say), then the setting when setup ends.
+-/// After it Android's own reports change at most once per SIM load, when
+-/// the subscription becomes known. Anything that starts another such round
+-/// clears this ([`Data::forget_choice`]). For a new SIM someone may have to
+-/// turn the switch off and on once more, or twice if it shows on but that was
+-/// only reported before setup was finished; the alternative is data nobody
+-/// asked for.
+-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+-pub enum Choice {
+-    /// No on yet.
+-    #[default]
+-    Nothing,
+-    /// On.
+-    On,
+-    /// On, then off: the next on is a choice.
+-    OnOff,
+-}
+-
+-impl Choice {
+-    /// Takes the next report; whether it is someone turning the switch on.
+-    fn report(&mut self, on: bool) -> bool {
+-        let (next, chosen) = match (*self, on) {
+-            (Choice::OnOff, true) => (Choice::On, true),
+-            (Choice::Nothing, true) => (Choice::On, false),
+-            (Choice::On, false) => (Choice::OnOff, false),
+-            (same, _) => (same, false),
+-        };
+-        *self = next;
+-        chosen
+-    }
+-}
+-
+ /// The answer to a setup the gate refuses: no `RadioError`, because
+ /// Android takes any for RADIO_NOT_AVAILABLE, a permanent failure of the
+ /// APN that later attempts then skip. This cause isn't permanent.
+@@ -247,7 +170,6 @@
+ /// Tells SIMs apart without storing the ICCID itself: 32 bits of FNV-1a.
+ /// Not a secret: ICCIDs have few unknown digits once the issuer is known, so
+ /// trying them all leaves a short list, and equal values mean the same SIM.
+-/// Remove [`SIM_PROP`] from bug reports before sharing them.
+ pub fn sim_id(iccid: &str) -> String {
+     let h = iccid.bytes().fold(0x811c_9dc5u32, |h, b| {
+         (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+@@ -702,7 +624,7 @@
+         }
+     }
+ 
+-    /// Whether the gate is still open: the property is `1`, no check of
++    /// Whether the gate is still open: the property isn't `0`, no check of
+     /// the SIM is under way and [`Data::close_gate`] hasn't run since the
+     /// setup began. Takes only the platform's lock (the radio's comes
+     /// first when both are held).
+@@ -711,7 +633,7 @@
+         // ends.
+         !self.sim_unchecked.load(Ordering::SeqCst)
+             && self.epoch_now.load(Ordering::SeqCst) == self.gate_epoch
+-            && lock(&self.platform).prop(GATE_PROP).as_deref() == Some("1")
++            && lock(&self.platform).prop(OFF_PROP).as_deref() != Some("0")
+     }
+ 
+     /// Starts one family's call on a new WDS client.
+@@ -734,12 +656,30 @@
+             // Older firmware may refuse it for IPv4, the default.
+             warn!("data mux {} IPv{family}: WDS Set IP Family: {e}", self.mux);
+         }
++        // A call by APN name alone doesn't ask for the P-CSCF servers; the
++        // modem's own profile for the IMS APN does.
++        let profile_3gpp = if self.profile.ims {
++            let p = w
++                .pcscf_profile(&self.profile.apn, TIMEOUT)
++                .unwrap_or_else(|e| {
++                    warn!("data mux {} IPv{family}: WDS profiles: {e}", self.mux);
++                    None
++                });
++            info!(
++                "data mux {} IPv{family}: IMS, modem profile {p:?}",
++                self.mux
++            );
++            p
++        } else {
++            None
++        };
+         let req = StartNetwork {
+             apn: &self.profile.apn,
+             auth: self.plan.auth,
+             username: self.profile.user.expose(),
+             password: self.profile.password.expose(),
+             ip_family: Some(family),
++            profile_3gpp,
+         };
+         // Mobile data may have been switched off during the steps before
+         // (DPM, WDA, the other family, the requests above): a connection
+@@ -771,8 +711,10 @@
+             }
+         };
+         info!(
+-            "data mux {} IPv{family}: connected, MTU {:?}",
+-            self.mux, settings.mtu
++            "data mux {} IPv{family}: connected, MTU {:?}, {} P-CSCF server(s)",
++            self.mux,
++            settings.mtu,
++            settings.pcscf_v4.len() + settings.pcscf_v6.len()
+         );
+         debug!("data mux {} IPv{family}: {settings:?}", self.mux);
+         Ok(Leg {
+@@ -806,14 +748,10 @@
+     pub gate_logged: Option<Closed>,
+     /// `setUserDataEnabled`; `None` until Android calls it.
+     pub user_enabled: Option<bool>,
+-    /// See [`Choice`].
+-    choice: Choice,
+-    /// [`SIM_PROP`] as set by this process, which counts even if the
+-    /// property couldn't be written.
+-    pub sim: Option<String>,
+-    /// Clearing [`APPROVE_PROP`] failed: whatever it holds may be an old
+-    /// approval, so no approval counts until a clear works.
+-    pub approval_stuck: bool,
++    /// Whether Android allows data while roaming; `None` until it says so.
++    pub roaming_allowed: Option<bool>,
++    /// [`sim_id`] of the SIM that `calls` belong to.
++    pub calls_sim: Option<String>,
+     /// Counts [`Data::close_gate`], so a setup that spans one is dropped.
+     pub gate_epoch: Arc<AtomicU64>,
+     /// The card reported something, or a setup began, and its ICCID isn't
+@@ -840,9 +778,8 @@
+             allowed: true,
+             gate_logged: None,
+             user_enabled: None,
+-            choice: Choice::default(),
+-            sim: None,
+-            approval_stuck: false,
++            roaming_allowed: None,
++            calls_sim: None,
+             gate_epoch: Arc::new(AtomicU64::new(0)),
+             sim_unchecked: Arc::default(),
+             gate_next: None,
+@@ -872,10 +809,10 @@
+         self.platform.as_ref().map(|p| DataConfig::read(&**lock(p)))
+     }
+ 
+-    /// Whether calls are allowed now, with the SIM `sim` ([`sim_id`]) in.
+-    pub fn gate(&self, sim: Option<&str>) -> Result<(), Closed> {
++    /// Whether calls are allowed now.
++    pub fn gate(&self, sim_known: bool, roaming: bool) -> Result<(), Closed> {
+         let prop = |name| self.platform.as_ref().and_then(|p| lock(p).prop(name));
+-        if prop(GATE_PROP).as_deref() != Some("1") {
++        if prop(OFF_PROP).as_deref() == Some("0") {
+             return Err(Closed::Property);
+         }
+         match self.user_enabled {
+@@ -883,137 +820,13 @@
+             Some(false) => return Err(Closed::SwitchOff),
+             Some(true) => {}
+         }
+-        let sim = sim.ok_or(Closed::NoSim)?;
+-        match self.sim.clone().or_else(|| prop(SIM_PROP)) {
+-            Some(s) if s == sim => Ok(()),
+-            _ => Err(Closed::OtherSim),
++        if roaming && self.roaming_allowed != Some(true) {
++            return Err(Closed::Roaming);
+         }
+-    }
+-
+-    /// Android reported the switch with `sim` in (`None`: no SIM, or not
+-    /// known which). Allows data for it if that was someone's choice.
+-    pub fn switch_report(&mut self, on: bool, sim: Option<String>) {
+-        let provisioned = self
+-            .platform
+-            .as_ref()
+-            .and_then(|p| lock(p).prop(PROVISIONED_PROP));
+-        if provisioned.as_deref() != Some("1") {
+-            if on {
+-                info!("switch reported before setup is finished: not taken as a choice");
+-            }
+-            self.forget_choice();
+-            return;
+-        }
+-        let Some(sim) = sim else {
+-            self.forget_choice();
+-            return;
+-        };
+-        if self.choice.report(on) {
+-            info!("mobile data switched on for this SIM");
+-            self.allow_sim(sim);
+-        }
+-    }
+-
+-    /// Takes a person's approval ([`APPROVE_PROP`]) for the SIM `sim` that
+-    /// is in, if there is one that counts: setup is finished, the value is
+-    /// this SIM's [`sim_id`], and Android's switch is on (the switch stays
+-    /// the master: approving never turns anything on). Allows the SIM,
+-    /// and uses the approval up.
+-    pub fn try_approval(&mut self, sim: Option<&str>) {
+-        let Some(p) = self.platform.clone() else {
+-            return;
+-        };
+-        if self.approval_stuck && !self.clear_approval() {
+-            return;
+-        }
+-        let (approved, finished) = {
+-            let l = lock(&p);
+-            (l.prop(APPROVE_PROP), l.prop(PROVISIONED_PROP))
+-        };
+-        let Some(approved) = approved.filter(|a| !a.is_empty()) else {
+-            return;
+-        };
+-        if finished.as_deref() != Some("1") {
+-            // Written before setup was finished: void, not kept for later.
+-            self.clear_approval();
+-            return;
+-        }
+-        if self.user_enabled != Some(true) {
+-            return;
+-        }
+-        // A value for another SIM is left alone: it may be for the one
+-        // that is about to be read. It is cleared when the SIM changes.
+-        if sim != Some(approved.as_str()) {
+-            return;
+-        }
+-        if self.sim.as_deref() == sim {
+-            // Allowed already.
+-            self.clear_approval();
+-            return;
+-        }
+-        // Used up before it counts: if it can't be cleared it could
+-        // survive a SIM swap, so then it doesn't count at all.
+-        if !self.clear_approval() {
+-            return;
+-        }
+-        info!("mobile data approved for this SIM");
+-        self.allow_sim(approved);
+-    }
+-
+-    /// Empties [`APPROVE_PROP`]; `false` if that failed, which blocks all
+-    /// approvals until a clear works.
+-    fn clear_approval(&mut self) -> bool {
+-        let ok = match &self.platform {
+-            Some(p) => lock(p).set_prop(APPROVE_PROP, ""),
+-            None => true,
+-        };
+-        if !ok && !self.approval_stuck {
+-            warn!("can't clear {APPROVE_PROP}: approvals are refused until it can be");
+-        }
+-        self.approval_stuck = !ok;
+-        ok
+-    }
+-
+-    /// Android reported the switch: an approval only counts if it was
+-    /// written while the switch was on, so one found when the switch is off
+-    /// or turns on is an old write and is voided. (The writer turns the
+-    /// switch on first, then writes.)
+-    pub fn switch_seen(&mut self, on: bool, was: Option<bool>) {
+-        if !on || was != Some(true) {
+-            self.clear_approval();
+-        }
+-    }
+-
+-    /// Publishes (or withdraws) [`NEEDED_PROP`].
+-    pub fn set_needed(&mut self, sim: Option<&str>) {
+-        if let Some(p) = &self.platform {
+-            lock(p).set_prop(NEEDED_PROP, sim.unwrap_or(""));
+-        }
+-    }
+-
+-    /// The SIM changed or went: an approval was for the old one.
+-    pub fn sim_changed(&mut self) {
+-        self.set_needed(None);
+-        self.clear_approval();
+-    }
+-
+-    /// Android may report the switch by itself now: the SIM changed or is
+-    /// being loaded, or Android's phone process or the modem restarted.
+-    pub fn forget_choice(&mut self) {
+-        self.choice = Choice::Nothing;
+-    }
+-
+-    /// Remembers that the switch was turned on for the SIM `sim`.
+-    fn allow_sim(&mut self, sim: String) {
+-        if let Some(p) = &self.platform {
+-            if !lock(p).set_prop(SIM_PROP, &sim) {
+-                warn!(
+-                    "can't set {SIM_PROP}: mobile data stops at a reboot until switched on again"
+-                );
+-            }
++        if !sim_known {
++            return Err(Closed::NoSim);
+         }
+-        self.sim = Some(sim);
+-        self.set_needed(None);
++        Ok(())
+     }
+ 
+     /// The gate closed, or may have: setups under way are dropped, and the
+diff --color -ruN a/daemons/radio-hal/src/hal/convert.rs b/daemons/radio-hal/src/hal/convert.rs
+--- a/daemons/radio-hal/src/hal/convert.rs
++++ b/daemons/radio-hal/src/hal/convert.rs
+@@ -175,15 +175,40 @@
+     }
+ }
+ 
+-pub fn reg_state(r: &m::RegStateResult) -> net::RegStateResult::RegStateResult {
++/// What only LTE has: IMS voice, and whether 5G can be used next to the cell
++/// (non-standalone), from which Android shows a 5G icon. `extraInfo` and the
++/// attach type stay unknown.
++fn lte_details(i: &qmi::nas::LteSystemInfo) -> net::EutranRegistrationInfo::EutranRegistrationInfo {
++    let nr = i.nr5g_available == Some(true);
++    net::EutranRegistrationInfo::EutranRegistrationInfo {
++        r#lteVopsInfo: net::LteVopsInfo::LteVopsInfo {
++            r#isVopsSupported: i.ims_voice == Some(true),
++            r#isEmcBearerSupported: false,
++        },
++        r#nrIndicators: net::NrIndicators::NrIndicators {
++            r#isEndcAvailable: nr,
++            r#isDcNrRestricted: i.dcnr_restricted == Some(true),
++            r#isNrAvailable: nr,
++        },
++        ..Default::default()
++    }
++}
++
++pub fn reg_state(
++    r: &m::RegStateResult,
++    lte: Option<qmi::nas::LteSystemInfo>,
++) -> net::RegStateResult::RegStateResult {
++    use net::AccessTechnologySpecificInfo::AccessTechnologySpecificInfo as Info;
+     net::RegStateResult::RegStateResult {
+         r#regState: net::RegState::RegState(r.reg_state as i32),
+         r#rat: radio_technology(r.rat),
+         r#reasonForDenial: net::RegistrationFailCause::RegistrationFailCause(r.reason_for_denial),
+         r#cellIdentity: cell_identity(&r.cell_identity),
+         r#registeredPlmn: r.registered_plmn.clone(),
+-        r#accessTechnologySpecificInfo:
+-            net::AccessTechnologySpecificInfo::AccessTechnologySpecificInfo::Noinit(false),
++        r#accessTechnologySpecificInfo: match lte {
++            Some(i) if r.rat == m::RadioTechnology::Lte => Info::EutranInfo(lte_details(&i)),
++            _ => Info::Noinit(false),
++        },
+     }
+ }
+ 
+@@ -237,6 +262,45 @@
+     }
+ }
+ 
++/// The cell the phone is registered on, with its signal. Neighbours are not
++/// listed.
++pub fn cell_info(r: &m::RegStateResult, s: &m::SignalStrength) -> Vec<net::CellInfo::CellInfo> {
++    use net::CellIdentity::CellIdentity as C;
++    use net::CellInfoRatSpecificInfo::CellInfoRatSpecificInfo as Info;
++    if !r.reg_state.is_registered() {
++        return Vec::new();
++    }
++    let s = signal_strength(s);
++    let info = match cell_identity(&r.cell_identity) {
++        C::Gsm(c) => Info::Gsm(net::CellInfoGsm::CellInfoGsm {
++            r#cellIdentityGsm: c,
++            r#signalStrengthGsm: s.r#gsm,
++        }),
++        C::Wcdma(c) => Info::Wcdma(net::CellInfoWcdma::CellInfoWcdma {
++            r#cellIdentityWcdma: c,
++            r#signalStrengthWcdma: s.r#wcdma,
++        }),
++        C::Tdscdma(c) => Info::Tdscdma(net::CellInfoTdscdma::CellInfoTdscdma {
++            r#cellIdentityTdscdma: c,
++            r#signalStrengthTdscdma: s.r#tdscdma,
++        }),
++        C::Lte(c) => Info::Lte(net::CellInfoLte::CellInfoLte {
++            r#cellIdentityLte: c,
++            r#signalStrengthLte: s.r#lte,
++        }),
++        C::Nr(c) => Info::Nr(net::CellInfoNr::CellInfoNr {
++            r#cellIdentityNr: c,
++            r#signalStrengthNr: s.r#nr,
++        }),
++        _ => return Vec::new(),
++    };
++    vec![net::CellInfo::CellInfo {
++        r#registered: true,
++        r#connectionStatus: net::CellConnectionStatus::CellConnectionStatus::PRIMARY_SERVING,
++        r#ratSpecificInfo: info,
++    }]
++}
++
+ pub fn threshold_info(
+     i: &net::SignalThresholdInfo::SignalThresholdInfo,
+ ) -> crate::radio::ThresholdInfo {
+@@ -306,6 +370,7 @@
+         password: qmi::Sensitive::new(p.r#password.clone()),
+         mtu_v4: p.r#mtuV4,
+         mtu_v6: p.r#mtuV6,
++        ims: p.r#supportedApnTypesBitmap & data::ApnTypes::ApnTypes::r#IMS.0 != 0,
+     }
+ }
+ 
+diff --color -ruN a/daemons/radio-hal/src/hal/generated.rs b/daemons/radio-hal/src/hal/generated.rs
+--- a/daemons/radio-hal/src/hal/generated.rs
++++ b/daemons/radio-hal/src/hal/generated.rs
+@@ -165,7 +165,7 @@
+         self.respond(|r| r.r#reportStkServiceIsRunningResponse(&info(_arg_serial, error::NONE)))
+     }
+     fn r#requestIccSimAuthentication(&self, _arg_serial: i32, _arg_authContext: i32, _arg_authData: &str, _arg_aid: &str) -> binder::Result<()> {
+-        self.respond(|r| r.r#requestIccSimAuthenticationResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), &Default::default()))
++        self.h_requestIccSimAuthentication(_arg_serial, _arg_authContext, _arg_authData, _arg_aid)
+     }
+     fn r#responseAcknowledgement(&self) -> binder::Result<()> {
+         Ok(())
+@@ -242,7 +242,7 @@
+         self.respond(|r| r.r#getCdmaRoamingPreferenceResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED), Default::default()))
+     }
+     fn r#getCellInfoList(&self, _arg_serial: i32) -> binder::Result<()> {
+-        self.respond(|r| r.r#getCellInfoListResponse(&info(_arg_serial, error::NONE), &[]))
++        self.h_getCellInfoList(_arg_serial)
+     }
+     fn r#getDataRegistrationState(&self, _arg_serial: i32) -> binder::Result<()> {
+         self.h_getDataRegistrationState(_arg_serial)
+@@ -275,7 +275,7 @@
+         Ok(())
+     }
+     fn r#setAllowedNetworkTypesBitmap(&self, _arg_serial: i32, _arg_networkTypeBitmap: i32) -> binder::Result<()> {
+-        self.respond(|r| r.r#setAllowedNetworkTypesBitmapResponse(&info(_arg_serial, error::NONE)))
++        self.h_setAllowedNetworkTypesBitmap(_arg_serial, _arg_networkTypeBitmap)
+     }
+     fn r#setBandMode(&self, _arg_serial: i32, _arg_mode: android_hardware_radio_network::aidl::android::hardware::radio::network::RadioBandMode::RadioBandMode) -> binder::Result<()> {
+         self.respond(|r| r.r#setBandModeResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+@@ -287,7 +287,7 @@
+         self.respond(|r| r.r#setCdmaRoamingPreferenceResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+     }
+     fn r#setCellInfoListRate(&self, _arg_serial: i32, _arg_rate: i32) -> binder::Result<()> {
+-        self.respond(|r| r.r#setCellInfoListRateResponse(&info(_arg_serial, error::NONE)))
++        self.h_setCellInfoListRate(_arg_serial, _arg_rate)
+     }
+     fn r#setIndicationFilter(&self, _arg_serial: i32, _arg_indicationFilter: i32) -> binder::Result<()> {
+         self.respond(|r| r.r#setIndicationFilterResponse(&info(_arg_serial, error::NONE)))
+@@ -299,7 +299,7 @@
+         self.respond(|r| r.r#setLocationUpdatesResponse(&info(_arg_serial, error::NONE)))
+     }
+     fn r#setNetworkSelectionModeAutomatic(&self, _arg_serial: i32) -> binder::Result<()> {
+-        self.respond(|r| r.r#setNetworkSelectionModeAutomaticResponse(&info(_arg_serial, error::NONE)))
++        self.h_setNetworkSelectionModeAutomatic(_arg_serial)
+     }
+     fn r#setNetworkSelectionModeManual(&self, _arg_serial: i32, _arg_operatorNumeric: &str, _arg_ran: android_hardware_radio::aidl::android::hardware::radio::AccessNetwork::AccessNetwork) -> binder::Result<()> {
+         self.respond(|r| r.r#setNetworkSelectionModeManualResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+@@ -448,7 +448,7 @@
+         self.h_setUserDataEnabled(_arg_serial, _arg_enabled)
+     }
+     fn r#setUserDataRoamingEnabled(&self, _arg_serial: i32, _arg_enabled: bool) -> binder::Result<()> {
+-        self.respond(|r| r.r#setUserDataRoamingEnabledResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
++        self.h_setUserDataRoamingEnabled(_arg_serial, _arg_enabled)
+     }
+     fn r#notifyImsDataNetwork(&self, _arg_serial: i32, _arg_info: &android_hardware_radio_data::aidl::android::hardware::radio::data::ImsDataNetworkInfo::ImsDataNetworkInfo) -> binder::Result<()> {
+         self.respond(|r| r.r#notifyImsDataNetworkResponse(&info(_arg_serial, error::REQUEST_NOT_SUPPORTED)))
+diff --color -ruN a/daemons/radio-hal/src/hal/handwritten.rs b/daemons/radio-hal/src/hal/handwritten.rs
+--- a/daemons/radio-hal/src/hal/handwritten.rs
++++ b/daemons/radio-hal/src/hal/handwritten.rs
+@@ -10,19 +10,26 @@
+ 
+ type Resp<T> = Strong<T>;
+ 
+-/// RadioAccessFamily bits (1 << RadioTechnology) of what doha's modem
+-/// can do: GSM/GPRS/EDGE, UMTS/HSPA/HSPA+, TD-SCDMA (listed by the SoC,
+-/// unused in Europe) and LTE. No NR, no legacy CDMA.
+-const RAF: i32 = (1 << 1) // GPRS
+-    | (1 << 2) // EDGE
+-    | (1 << 3) // UMTS
+-    | (1 << 9) // HSDPA
+-    | (1 << 10) // HSUPA
+-    | (1 << 11) // HSPA
+-    | (1 << 14) // LTE
+-    | (1 << 15) // HSPAP
+-    | (1 << 16) // GSM
+-    | (1 << 17); // TD_SCDMA
++/// Android's RadioAccessFamily bits (1 << RadioTechnology) of each of the
++/// modem's modes.
++const FAMILIES: [(u16, i32); 5] = {
++    use qmi::nas::rat_mode::*;
++    [
++        (GSM, 1 << 16 | 1 << 1 | 1 << 2),                          // GSM, GPRS, EDGE
++        (UMTS, 1 << 3 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 15),     // UMTS, HSPA, HSPA+
++        (LTE, 1 << 14 | 1 << 19),                                  // LTE, carrier aggregation
++        (TD_SCDMA, 1 << 17),
++        (NR5G, 1 << 20),
++    ]
++};
++
++fn raf_of(modes: u16) -> i32 {
++    FAMILIES.iter().filter(|(m, _)| modes & m != 0).fold(0, |r, (_, f)| r | f)
++}
++
++fn modes_of(raf: i32) -> u16 {
++    FAMILIES.iter().filter(|(_, f)| raf & f != 0).fold(0, |r, (m, _)| r | m)
++}
+ 
+ // ----- IRadioConfig -----
+ 
+@@ -117,14 +124,18 @@
+     }
+ 
+     pub(super) fn h_getRadioCapability(&self, serial: i32) -> binder::Result<()> {
++        let (e, raf) = match self.slot.with(|r| r.supported_modes()) {
++            Ok(m) => (error::NONE, raf_of(m)),
++            Err(e) => (e, 0),
++        };
+         let rc = mdm::RadioCapability::RadioCapability {
+             r#session: 0,
+             r#phase: mdm::RadioCapability::PHASE_CONFIGURED,
+-            r#raf: RAF,
++            r#raf: raf,
+             r#logicalModemUuid: String::new(),
+             r#status: mdm::RadioCapability::STATUS_NONE,
+         };
+-        self.respond(|r| r.r#getRadioCapabilityResponse(&info(serial, error::NONE), &rc))
++        self.respond(|r| r.r#getRadioCapabilityResponse(&info(serial, e), &rc))
+     }
+ 
+     pub(super) fn h_setRadioPower(
+@@ -359,6 +370,20 @@
+         self.respond(|r| r.r#iccTransmitApduBasicChannelResponse(&info(serial, e), &res))
+     }
+ 
++    pub(super) fn h_requestIccSimAuthentication(
++        &self,
++        serial: i32,
++        context: i32,
++        data: &str,
++        aid: &str,
++    ) -> binder::Result<()> {
++        let (e, res) = self
++            .slot
++            .with(|r| r.sim_authentication(context, data, aid));
++        let res = convert::icc_io_result(&res);
++        self.respond(|r| r.r#requestIccSimAuthenticationResponse(&info(serial, e), &res))
++    }
++
+     pub(super) fn h_areUiccApplicationsEnabled(&self, serial: i32) -> binder::Result<()> {
+         self.respond(|r| r.r#areUiccApplicationsEnabledResponse(&info(serial, error::NONE), true))
+     }
+@@ -380,14 +405,14 @@
+     pub(super) fn h_getVoiceRegistrationState(&self, serial: i32) -> binder::Result<()> {
+         let v = self
+             .slot
+-            .with(|r| convert::reg_state(r.state().voice_registration()));
++            .with(|r| convert::reg_state(r.state().voice_registration(), r.lte_info()));
+         self.respond(|r| r.r#getVoiceRegistrationStateResponse(&info(serial, error::NONE), &v))
+     }
+ 
+     pub(super) fn h_getDataRegistrationState(&self, serial: i32) -> binder::Result<()> {
+         let v = self
+             .slot
+-            .with(|r| convert::reg_state(r.state().data_registration()));
++            .with(|r| convert::reg_state(r.state().data_registration(), r.lte_info()));
+         self.respond(|r| r.r#getDataRegistrationStateResponse(&info(serial, error::NONE), &v))
+     }
+ 
+@@ -413,6 +438,18 @@
+         self.respond(|r| r.r#getSignalStrengthResponse(&info(serial, error::NONE), &s))
+     }
+ 
++    pub(super) fn h_getCellInfoList(&self, serial: i32) -> binder::Result<()> {
++        let cells = self.slot.with(|r| {
++            convert::cell_info(r.serving_registration(), r.state().signal_strength())
++        });
++        self.respond(|r| r.r#getCellInfoListResponse(&info(serial, error::NONE), &cells))
++    }
++
++    pub(super) fn h_setCellInfoListRate(&self, serial: i32, rate: i32) -> binder::Result<()> {
++        let e = self.slot.with(|r| r.set_cell_info_rate(rate));
++        self.respond(|r| r.r#setCellInfoListRateResponse(&info(serial, e)))
++    }
++
+     pub(super) fn h_setSignalStrengthReportingCriteria(
+         &self,
+         serial: i32,
+@@ -434,12 +471,29 @@
+     }
+ 
+     pub(super) fn h_getNetworkSelectionMode(&self, serial: i32) -> binder::Result<()> {
+-        // The modem selects automatically (manual selection unsupported).
+-        self.respond(|r| r.r#getNetworkSelectionModeResponse(&info(serial, error::NONE), false))
++        let (e, manual) = match self.slot.with(|r| r.manual_selection()) {
++            Ok(m) => (error::NONE, m),
++            Err(e) => (e, false),
++        };
++        self.respond(|r| r.r#getNetworkSelectionModeResponse(&info(serial, e), manual))
++    }
++
++    pub(super) fn h_setNetworkSelectionModeAutomatic(&self, serial: i32) -> binder::Result<()> {
++        let e = self.slot.with(|r| r.set_automatic_selection());
++        self.respond(|r| r.r#setNetworkSelectionModeAutomaticResponse(&info(serial, e)))
+     }
+ 
+     pub(super) fn h_getAllowedNetworkTypesBitmap(&self, serial: i32) -> binder::Result<()> {
+-        self.respond(|r| r.r#getAllowedNetworkTypesBitmapResponse(&info(serial, error::NONE), RAF))
++        let (e, raf) = match self.slot.with(|r| r.allowed_modes()) {
++            Ok(m) => (error::NONE, raf_of(m)),
++            Err(e) => (e, 0),
++        };
++        self.respond(|r| r.r#getAllowedNetworkTypesBitmapResponse(&info(serial, e), raf))
++    }
++
++    pub(super) fn h_setAllowedNetworkTypesBitmap(&self, serial: i32, raf: i32) -> binder::Result<()> {
++        let e = self.slot.with(|r| r.set_allowed_modes(modes_of(raf)));
++        self.respond(|r| r.r#setAllowedNetworkTypesBitmapResponse(&info(serial, e)))
+     }
+ 
+     pub(super) fn h_getUsageSetting(&self, serial: i32) -> binder::Result<()> {
+@@ -564,7 +618,6 @@
+     ) -> binder::Result<()> {
+         set(&self.resp, r.clone());
+         set(&self.ind.data, i.clone());
+-        self.slot.with(|r| r.data_client_connected());
+         Ok(())
+     }
+ 
+@@ -577,7 +630,7 @@
+         serial: i32,
+         _access_network: base::AccessNetwork::AccessNetwork,
+         profile: &data::DataProfileInfo::DataProfileInfo,
+-        _roaming_allowed: bool,
++        roaming_allowed: bool,
+         _reason: data::DataRequestReason::DataRequestReason,
+         _addresses: &[data::LinkAddress::LinkAddress],
+         _dnses: &[String],
+@@ -585,6 +638,7 @@
+         _slice_info: Option<&data::SliceInfo::SliceInfo>,
+         _match_all_rule_allowed: bool,
+     ) -> binder::Result<()> {
++        self.slot.with(|r| r.set_data_roaming_allowed(roaming_allowed));
+         let (e, res) = self.slot.setup_data_call(&convert::data_profile(profile));
+         let res = convert::data_call_result(&res);
+         self.respond(|r| r.r#setupDataCallResponse(&info(serial, e), &res))
+@@ -630,6 +684,11 @@
+         self.respond(|r| r.r#setInitialAttachApnResponse(&info(serial, e)))
+     }
+ 
++    pub(super) fn h_setUserDataRoamingEnabled(&self, serial: i32, on: bool) -> binder::Result<()> {
++        let e = self.slot.with(|r| r.set_data_roaming_allowed(on));
++        self.respond(|r| r.r#setUserDataRoamingEnabledResponse(&info(serial, e)))
++    }
++
+     pub(super) fn h_setDataAllowed(&self, serial: i32, allow: bool) -> binder::Result<()> {
+         let e = self.slot.with(|r| r.set_data_allowed(allow));
+         self.respond(|r| r.r#setDataAllowedResponse(&info(serial, e)))
+diff --color -ruN a/daemons/radio-hal/src/hal/mod.rs b/daemons/radio-hal/src/hal/mod.rs
+--- a/daemons/radio-hal/src/hal/mod.rs
++++ b/daemons/radio-hal/src/hal/mod.rs
+@@ -14,7 +14,7 @@
+ use crate::radio::{error, Callbacks, Radio, SlotStatus};
+ use crate::service::Shared;
+ use binder::{BinderFeatures, Strong};
+-use ril_core::aidl::{RadioState, SignalStrength};
++use ril_core::aidl::{RadioState, RegStateResult, SignalStrength};
+ use ril_core::Config;
+ use std::process::ExitCode;
+ use std::sync::{Arc, Mutex};
+@@ -110,6 +110,15 @@
+             );
+         }
+     }
++
++    fn cell_info_list(&self, reg: &RegStateResult, s: &SignalStrength) {
++        if let Some(i) = get(&self.network) {
++            check(
++                "cellInfoList",
++                i.r#cellInfoList(UNSOLICITED, &convert::cell_info(reg, s)),
++            );
++        }
++    }
+ 
+     // Each MT message is acked by Android (acknowledgeLastIncomingGsmSms):
+     // UNSOLICITED_ACK_EXP would add a wakelock handshake the HAL doesn't
+diff --color -ruN a/daemons/radio-hal/src/radio.rs b/daemons/radio-hal/src/radio.rs
+--- a/daemons/radio-hal/src/radio.rs
++++ b/daemons/radio-hal/src/radio.rs
+@@ -18,8 +18,8 @@
+ use qmi::uim;
+ use qmi::{dms, nas, voice, wms, Message, Sensitive, Transport};
+ use ril_core::aidl::{
+-    app, card, CardStatus, IccIo, IccIoResult, PinState, RadioState, RadioTechnology,
+-    SignalStrength, SimApdu,
++    app, card, CardStatus, IccIo, IccIoResult, PinState, RadioState, RadioTechnology, RegStateResult,
++    SignalStrength, SimApdu, VALUE_UNAVAILABLE,
+ };
+ use ril_core::data::{self as rdata, cause, DataCallResult, DataProfile};
+ use ril_core::pin::{self, Action, PinResult, Which};
+@@ -27,6 +27,7 @@
+ use ril_core::voice::{self as calls, CallTable};
+ use ril_core::{channel, files, iccio, modem, sim, startup};
+ use ril_core::{Config, Event, Notification, RilState};
++use std::cell::Cell;
+ use std::collections::VecDeque;
+ use std::sync::atomic::Ordering;
+ use std::sync::{Arc, Mutex};
+@@ -189,6 +190,8 @@
+     fn network_state_changed(&self);
+     /// `IRadioNetworkIndication.currentSignalStrength`.
+     fn current_signal_strength(&self, s: &SignalStrength);
++    /// `IRadioNetworkIndication.cellInfoList` for the cell of `reg`.
++    fn cell_info_list(&self, reg: &RegStateResult, s: &SignalStrength);
+     /// `IRadioMessagingIndication.newSms` (SMSC address first). False if
+     /// Android hasn't registered its messaging callbacks yet (the HAL then
+     /// refuses the message so that the network retries).
+@@ -218,6 +221,9 @@
+     fn current_signal_strength(&self, s: &SignalStrength) {
+         (**self).current_signal_strength(s)
+     }
++    fn cell_info_list(&self, reg: &RegStateResult, s: &SignalStrength) {
++        (**self).cell_info_list(reg, s)
++    }
+     fn new_sms(&self, pdu: &[u8]) -> bool {
+         (**self).new_sms(pdu)
+     }
+@@ -555,10 +561,20 @@
+     broadcast: (bool, Vec<wms::BroadcastChannel>),
+     /// The usage setting to set at each attach ([`usage_at_attach`]).
+     usage_at_attach: Option<u32>,
++    /// What the modem can do, as [`nas::rat_mode`] bits, once it said so.
++    rats: Option<u16>,
++    /// The technologies Android allows, to set again after a modem restart.
++    allowed_modes: Option<u16>,
+     /// The last system selection preference and LTE system info logged,
+     /// to log only changes.
+     selection: Option<nas::SystemSelectionPreference>,
+     lte_info: Option<nas::LteSystemInfo>,
++    /// The least time between two `cellInfoList`; `None`: Android wants none.
++    cell_info_rate: Option<Duration>,
++    /// When the last one went out.
++    cell_info_sent: Option<Instant>,
++    /// The cell or its signal changed since then.
++    cell_info_changed: Cell<bool>,
+     /// The last call list the modem gave.
+     calls: CallTable,
+     /// The modem sends All Call Status (Indication Register succeeded), so
+@@ -568,6 +584,19 @@
+     cb: C,
+ }
+ 
++/// The [`nas::rat_mode`] bit of a DMS radio interface, 0 for others (CDMA).
++fn mode_of_interface(i: u8) -> u16 {
++    use qmi::dms::radio_interface as ri;
++    match i {
++        ri::GSM => nas::rat_mode::GSM,
++        ri::UMTS => nas::rat_mode::UMTS,
++        ri::LTE => nas::rat_mode::LTE,
++        ri::TD_SCDMA => nas::rat_mode::TD_SCDMA,
++        ri::NR5G => nas::rat_mode::NR5G,
++        _ => 0,
++    }
++}
++
+ impl<T: Transport, C: Callbacks> Radio<T, C> {
+     pub fn new(config: Config, cb: C) -> Self {
+         Radio {
+@@ -591,8 +620,13 @@
+             pending_ack: None,
+             broadcast: (false, Vec::new()),
+             usage_at_attach: None,
++            rats: None,
++            allowed_modes: None,
+             selection: None,
+             lte_info: None,
++            cell_info_rate: None,
++            cell_info_sent: None,
++            cell_info_changed: Cell::new(false),
+             calls: CallTable::default(),
+             call_indications: false,
+             data: Data::default(),
+@@ -617,6 +651,11 @@
+         &self.state
+     }
+ 
++    /// The LTE system info as of the last registration change.
++    pub fn lte_info(&self) -> Option<nas::LteSystemInfo> {
++        self.lte_info
++    }
++
+     #[cfg_attr(not(test), allow(dead_code))]
+     pub fn callbacks(&self) -> &C {
+         &self.cb
+@@ -668,6 +707,13 @@
+             }
+         }
+ 
++        self.rats = None;
++        if let Some(modes) = self.allowed_modes {
++            if let Err(e) = self.apply_modes(modes) {
++                warn!("allowed network types: error {e}");
++            }
++        }
++        let c = self.clients.as_mut().expect("just set");
+         match c.dms.revision(TIMEOUT) {
+             Ok(r) => {
+                 info!("modem firmware {r}");
+@@ -949,10 +995,8 @@
+                 self.after_iccid_read();
+             }
+             if now != sim || modem_gone {
+-                // Permission for mobile data is for the SIM that was in.
++                // The calls are those of the SIM that was in.
+                 self.data.close_gate(None);
+-                self.data.forget_choice();
+-                self.data.sim_changed();
+                 if sim.0.is_some() && now.0.is_some() && sim.0 != now.0 {
+                     info!("another SIM without a removal seen");
+                     // Ask for this one's provider name, below.
+@@ -977,11 +1021,6 @@
+                         if ready && !self.sub_ready {
+                             queue.extend(self.query_operator_name());
+                         }
+-                        if ready != self.sub_ready {
+-                            // Android loads the SIM after this, and then
+-                            // reports the mobile data switch by itself.
+-                            self.data.forget_choice();
+-                        }
+                         self.sub_ready = ready;
+                     }
+                     _ => {}
+@@ -1099,8 +1138,12 @@
+                     v.reg_state, v.rat, d.reg_state, d.rat
+                 );
+                 self.cb.network_state_changed();
++                self.cell_info_changed.set(true);
++            }
++            Notification::CurrentSignalStrength(s) => {
++                self.cb.current_signal_strength(s);
++                self.cell_info_changed.set(true);
+             }
+-            Notification::CurrentSignalStrength(s) => self.cb.current_signal_strength(s),
+         }
+     }
+ 
+@@ -1134,7 +1177,7 @@
+                 };
+                 let b = |v: Option<bool>| v.map_or("?", |v| if v { "yes" } else { "no" });
+                 info!(
+-                    "LTE system info {when}: service {}, reject {}, LTE voice {}, IMS voice {}",
++                    "LTE system info {when}: service {}, reject {}, LTE voice {}, IMS voice {}, 5G next to it {}, restricted {}",
+                     st(i.service_status),
+                     i.reject.map_or("none".into(), |(d, c)| format!(
+                         "domain {} cause {c} ({})",
+@@ -1143,6 +1186,8 @@
+                     )),
+                     b(i.lte_voice),
+                     b(i.ims_voice),
++                    b(i.nr5g_available),
++                    b(i.dcnr_restricted),
+                 );
+                 self.lte_info = Some(i);
+             }
+@@ -1708,6 +1753,45 @@
+         (error::SIM_ERR, IccIoResult::default())
+     }
+ 
++    /// `requestIccSimAuthentication`: AUTHENTICATE on a logical channel of
++    /// its own, so the modem's selected application is left alone.
++    pub fn sim_authentication(
++        &mut self,
++        context: i32,
++        data: &str,
++        aid: &str,
++    ) -> (i32, IccIoResult) {
++        let fail = |e| (e, IccIoResult::default());
++        // Without an application there is nothing to select on the channel.
++        if aid.is_empty() {
++            return fail(error::INVALID_ARGUMENTS);
++        }
++        // Checks the arguments before a channel is opened.
++        if let Err(e) = channel::auth_command(1, context, data) {
++            return fail(e);
++        }
++        let ch = match self.open_channel(aid, 0x0c) {
++            Ok((ch, _)) => ch,
++            Err(e) => return fail(e),
++        };
++        let (mut e, mut res) = match channel::auth_command(ch, context, data) {
++            Ok(a) => self.transmit_apdu(&a, true),
++            Err(e) => fail(e),
++        };
++        if e == error::NONE {
++            info!("SIM authentication: status {:02x}{:02x}", res.sw1, res.sw2);
++            (e, res) = match channel::auth_result(&res) {
++                Ok(r) => (e, r),
++                Err(e) => fail(e),
++            };
++        }
++        let c = self.close_channel(ch);
++        if c != error::NONE {
++            warn!("close logical channel {ch}: error {c}");
++        }
++        (e, res)
++    }
++
+     /// `getFacilityLockForApp`: only "SC" (the SIM PIN lock), answered
+     /// from the card status: 1 when the application's PIN1 (or the
+     /// universal PIN replacing it) is enabled, 0 when disabled. Other
+@@ -1782,6 +1866,49 @@
+         RadioTechnology::Unknown
+     }
+ 
++    /// The registration that names the serving cell. The data one follows it
++    /// on LTE and 5G; the voice one is all there is without data service.
++    pub fn serving_registration(&self) -> &RegStateResult {
++        let d = self.state.data_registration();
++        if d.reg_state.is_registered() {
++            d
++        } else {
++            self.state.voice_registration()
++        }
++    }
++
++    /// `setCellInfoListRate`: the least time in ms between two
++    /// `cellInfoList`, or `VALUE_UNAVAILABLE` for none. The present list
++    /// follows at once, because the next change may be far away.
++    pub fn set_cell_info_rate(&mut self, ms: i32) -> i32 {
++        let Ok(rate) = u64::try_from(ms) else {
++            return error::INVALID_ARGUMENTS;
++        };
++        self.cell_info_rate = (ms != VALUE_UNAVAILABLE).then(|| Duration::from_millis(rate));
++        self.cell_info_changed.set(true);
++        error::NONE
++    }
++
++    /// When to call [`Radio::send_cell_info`].
++    pub fn cell_info_due(&self) -> Option<Instant> {
++        let rate = self.cell_info_rate?;
++        self.cell_info_changed
++            .get()
++            .then(|| self.cell_info_sent.map_or_else(Instant::now, |t| t + rate))
++    }
++
++    /// Sends `cellInfoList` if there is something new and Android's rate
++    /// allows it.
++    pub fn send_cell_info(&mut self, now: Instant) {
++        if self.cell_info_due().is_none_or(|at| at > now) {
++            return;
++        }
++        self.cell_info_sent = Some(now);
++        self.cell_info_changed.set(false);
++        self.cb
++            .cell_info_list(self.serving_registration(), self.state.signal_strength());
++    }
++
+     /// `setSignalStrengthReportingCriteria`: NAS Config Signal Info with
+     /// [`thresholds_from`]. Kept and sent again after a modem restart.
+     pub fn set_signal_criteria(&mut self, infos: &[ThresholdInfo]) -> i32 {
+@@ -1825,6 +1952,50 @@
+         }
+     }
+ 
++    /// `getNetworkSelectionMode`: whether a network was chosen by hand.
++    pub fn manual_selection(&mut self) -> Result<bool, i32> {
++        let c = self.clients()?;
++        let r = c.nas.system_selection_preference(TIMEOUT);
++        self.drain();
++        match r {
++            Ok(p) => match p.network_selection {
++                Some(v @ (0 | 1)) => Ok(v == 1),
++                v => {
++                    warn!("NAS Get System Selection Preference: network selection {v:?}");
++                    Err(error::INTERNAL_ERR)
++                }
++            },
++            Err(e) => {
++                warn!("NAS Get System Selection Preference: {e}");
++                Err(radio_error_of(&e))
++            }
++        }
++    }
++
++    /// `setNetworkSelectionModeAutomatic`. Asks the modem only when it is
++    /// not automatic yet: the same again would make it search once more.
++    pub fn set_automatic_selection(&mut self) -> i32 {
++        if self.manual_selection() == Ok(false) {
++            return error::NONE;
++        }
++        let c = match self.clients() {
++            Ok(c) => c,
++            Err(e) => return e,
++        };
++        let r = c.nas.set_automatic_selection(TIMEOUT);
++        self.drain();
++        match r {
++            Ok(()) => {
++                info!("automatic network selection until power cycle");
++                error::NONE
++            }
++            Err(e) => {
++                warn!("NAS Set System Selection Preference (automatic): {e}");
++                radio_error_of(&e)
++            }
++        }
++    }
++
+     /// `setUsageSetting`: NAS Set System Selection Preference with the
+     /// usage preference only, until the modem restarts (`nas::usage_request`:
+     /// no NV write). AIDL `UsageSetting` values are QMI's.
+@@ -1855,6 +2026,75 @@
+         }
+     }
+ 
++    /// The technologies of the modem, asked for once per modem start.
++    pub fn supported_modes(&mut self) -> Result<u16, i32> {
++        if let Some(m) = self.rats {
++            return Ok(m);
++        }
++        let c = self.clients()?;
++        let r = c.dms.radio_interfaces(TIMEOUT);
++        self.drain();
++        match r {
++            Ok(list) => {
++                let modes = list.iter().fold(0, |m, &i| m | mode_of_interface(i));
++                info!("modem supports {}", nas::rat_mode::names(modes));
++                self.rats = Some(modes);
++                Ok(modes)
++            }
++            Err(e) => {
++                warn!("DMS Get Capabilities: {e}");
++                Err(radio_error_of(&e))
++            }
++        }
++    }
++
++    /// `getAllowedNetworkTypesBitmap`: what the modem uses now.
++    pub fn allowed_modes(&mut self) -> Result<u16, i32> {
++        let c = self.clients()?;
++        let r = c.nas.system_selection_preference(TIMEOUT);
++        self.drain();
++        match r {
++            Ok(p) => p.mode_preference.ok_or(error::INTERNAL_ERR),
++            Err(e) => {
++                warn!("NAS Get System Selection Preference: {e}");
++                Err(radio_error_of(&e))
++            }
++        }
++    }
++
++    /// `setAllowedNetworkTypesBitmap`: the modem searches only these
++    /// [`nas::rat_mode`]s, until it restarts (no NV write); [`Radio::attach`]
++    /// then sets them again.
++    pub fn set_allowed_modes(&mut self, wanted: u16) -> i32 {
++        match self.apply_modes(wanted) {
++            Ok(()) => {
++                self.allowed_modes = Some(wanted);
++                error::NONE
++            }
++            Err(e) => e,
++        }
++    }
++
++    fn apply_modes(&mut self, wanted: u16) -> Result<(), i32> {
++        let modes = wanted & self.supported_modes()?;
++        if modes == 0 {
++            return Err(error::INVALID_ARGUMENTS);
++        }
++        // The same again would only make the modem search once more.
++        if self.allowed_modes() == Ok(modes) {
++            return Ok(());
++        }
++        let c = self.clients()?;
++        let r = c.nas.set_modes(modes, TIMEOUT);
++        self.drain();
++        r.map_err(|e| {
++            warn!("NAS Set System Selection Preference (modes {modes:#x}): {e}");
++            radio_error_of(&e)
++        })?;
++        info!("network types {} until power cycle", nas::rat_mode::names(modes));
++        Ok(())
++    }
++
+     // ----- IRadioVoice -----
+ 
+     fn voice(&mut self) -> Result<&mut voice::Voice<T>, i32> {
+@@ -2497,9 +2737,13 @@
+         (cs.card_state == card::STATE_PRESENT && !iccid.is_empty()).then(|| dat::sim_id(iccid))
+     }
+ 
++    fn data_roaming(&self) -> bool {
++        self.state.data_registration().reg_state == ril_core::aidl::RegState::RegRoaming
++    }
++
+     /// Whether mobile data is allowed now, see [`dat::Data::gate`].
+     fn data_gate(&self) -> Result<(), Closed> {
+-        self.data.gate(self.sim_id().as_deref())?;
++        self.data.gate(self.sim_id().is_some(), self.data_roaming())?;
+         if self.card_events {
+             Ok(())
+         } else {
+@@ -2513,11 +2757,6 @@
+             warn!("setupDataCall refused: {why}");
+             self.data.gate_logged = Some(why);
+         }
+-        if why == Closed::OtherSim {
+-            // Ask for a person's approval, see [`dat::APPROVE_PROP`].
+-            let sim = self.sim_id();
+-            self.data.set_needed(sim.as_deref());
+-        }
+         let mut r = dat::gate_failure(why);
+         let sim = matches!(why, Closed::NoSim | Closed::NoCardEvents);
+         if sim && self.card_seen() && !self.card_retry_soon() {
+@@ -2527,18 +2766,21 @@
+         r
+     }
+ 
+-    /// Android's phone process (re)started: it reports the mobile data
+-    /// switch by itself then, see [`dat::Choice`].
+-    pub fn data_client_connected(&mut self) {
+-        self.data.forget_choice();
++    /// `setUserDataRoamingEnabled`, and the same from `setupDataCall`.
++    pub fn set_data_roaming_allowed(&mut self, on: bool) -> i32 {
++        let was = self.data.roaming_allowed.replace(on);
++        if was != Some(on) {
++            info!("data roaming: {}", if on { "on" } else { "off" });
++        }
++        if !on && was == Some(true) {
++            self.data.close_gate(Some(Instant::now() + dat::GATE_POLL));
++        }
++        error::NONE
+     }
+ 
+-    /// `setUserDataEnabled`: the state of the mobile data switch. Android
+-    /// repeats it by itself; [`dat::Choice`] says when it is someone
+-    /// allowing data for the SIM that is in.
++    /// `setUserDataEnabled`: the state of the mobile data switch.
+     pub fn set_user_data_enabled(&mut self, on: bool) -> i32 {
+         let was = self.data.user_enabled.replace(on);
+-        self.data.switch_seen(on, was);
+         if was != Some(on) {
+             info!("mobile data switch: {}", if on { "on" } else { "off" });
+         }
+@@ -2546,9 +2788,6 @@
+             // Android ends its own calls; the check takes what it leaves.
+             self.data.close_gate(Some(Instant::now() + dat::GATE_POLL));
+         }
+-        let sim = self.sim_id();
+-        self.data.switch_report(on, sim.clone());
+-        self.data.try_approval(sim.as_deref());
+         error::NONE
+     }
+ 
+@@ -2566,8 +2805,6 @@
+         if self.clients.is_none() {
+             return refuse(error::RADIO_NOT_AVAILABLE, cause::ERROR_UNSPECIFIED);
+         }
+-        let sim = self.sim_id();
+-        self.data.try_approval(sim.as_deref());
+         if let Err(why) = self.data_gate() {
+             // Only the ICCID is missing and nothing will read it: the read
+             // below does, or a SIM allowed before stays refused until its
+@@ -2586,8 +2823,7 @@
+             return Err(Box::new((error::NONE, self.gate_refusal(why))));
+         }
+         self.data.gate_logged = None;
+-        let roaming =
+-            self.state.data_registration().reg_state == ril_core::aidl::RegState::RegRoaming;
++        let roaming = self.data_roaming();
+         let plan = match rdata::plan(profile, roaming) {
+             Ok(p) => p,
+             Err(c) => return refuse(error::NONE, c),
+@@ -2680,6 +2916,7 @@
+             call.remove_lost_addresses(&out.platform, &before);
+         }
+         call.update_result();
++        self.data.calls_sim = self.sim_id();
+         let r = call.result.clone();
+         info!(
+             "data call {} up on {}: {} address(es), protocol {}",
+@@ -2724,8 +2961,11 @@
+             return;
+         }
+         self.data.gate_next = Some(now + dat::GATE_POLL);
+-        let Err(why) = self.data_gate() else {
+-            return;
++        let same_sim = self.data.calls_sim == self.sim_id();
++        let why = match self.data_gate() {
++            Err(why) => why,
++            Ok(()) if !same_sim => Closed::NoSim,
++            Ok(()) => return,
+         };
+         let platform = self.data.platform.clone().expect("calls need a platform");
+         warn!(
+@@ -2745,13 +2985,13 @@
+     }
+ 
+     /// Changes whenever the service loop has to look again at what it
+-    /// waits for: the data sockets, or the time of the gate check or of
+-    /// [`Radio::retry_card`].
++    /// waits for: the data sockets, or the time of the gate check, of
++    /// [`Radio::retry_card`] or of [`Radio::send_cell_info`].
+     pub fn data_watch(&self) -> (usize, u64, Option<Instant>) {
+         (
+             self.data.calls.iter().map(|c| c.legs.len()).sum(),
+             self.data.epoch(),
+-            self.card_retry_due(),
++            self.card_retry_due().into_iter().chain(self.cell_info_due()).min(),
+         )
+     }
+ 
+@@ -3568,6 +3808,36 @@
+     }
+ 
+     #[test]
++    fn cell_info_list_at_the_rate_android_asks_for() {
++        let m = Modem::new();
++        m.no_sim_online();
++        let mut r = m.radio();
++        let sent = |r: &Radio<MockT, Recorder>| {
++            let log = r.callbacks().log();
++            log.iter().filter(|c| **c == Cb::CellInfo).count()
++        };
++        // Nothing before Android asks, nor when it wants none.
++        r.cell_info_changed.set(true);
++        assert_eq!(r.cell_info_due(), None);
++        assert_eq!(r.set_cell_info_rate(VALUE_UNAVAILABLE), error::NONE);
++        assert_eq!(r.cell_info_due(), None);
++        assert_eq!(r.set_cell_info_rate(-1), error::INVALID_ARGUMENTS);
++        // The present list at once.
++        assert_eq!(r.set_cell_info_rate(10_000), error::NONE);
++        let t = Instant::now() + Duration::from_secs(1);
++        r.send_cell_info(t);
++        assert_eq!(sent(&r), 1);
++        assert_eq!(r.cell_info_due(), None, "no polling without a change");
++        // A change waits for the rate, and is not lost.
++        r.dispatch(&Notification::NetworkStateChanged);
++        assert_eq!(r.cell_info_due(), Some(t + Duration::from_secs(10)));
++        r.send_cell_info(t + Duration::from_secs(9));
++        assert_eq!(sent(&r), 1);
++        r.send_cell_info(t + Duration::from_secs(10));
++        assert_eq!(sent(&r), 2);
++    }
++
++    #[test]
+     fn signal_criteria() {
+         let infos = [
+             ThresholdInfo {
+@@ -4039,6 +4309,76 @@
+     }
+ 
+     #[test]
++    fn allowed_network_types() {
++        use nas::rat_mode::*;
++        let get = nas::msg::GET_SYSTEM_SELECTION_PREFERENCE;
++        let set = nas::msg::SET_SYSTEM_SELECTION_PREFERENCE;
++        let modes = |v: u16| {
++            let v = v.to_le_bytes();
++            ok(&[0x11, 2, 0, v[0], v[1]])
++        };
++        let m = Modem::new();
++        m.no_sim_online();
++        let mut r = m.radio();
++        // The modem says nothing about itself: nothing is guessed or sent.
++        assert_eq!(r.supported_modes(), Err(error::MODEM_ERR));
++        assert_eq!(r.set_allowed_modes(LTE), error::MODEM_ERR);
++        // GSM, UMTS, LTE and 5G; 1x (0x01) is not offered to Android.
++        let caps = [
++            0x01, 16, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 2, 5, 0x04, 0x05, 0x08, 0x0a, 0x01,
++        ];
++        m.dms.reply(qmi::dms::msg::GET_CAPABILITIES, ok(&caps));
++        assert_eq!(r.supported_modes(), Ok(GSM | UMTS | LTE | NR5G));
++
++        m.nas.reply(get, modes(GSM | UMTS | LTE | NR5G));
++        assert_eq!(r.allowed_modes(), Ok(GSM | UMTS | LTE | NR5G));
++        // The same again: no request.
++        assert_eq!(r.set_allowed_modes(GSM | UMTS | LTE | NR5G), error::NONE);
++        assert!(m.nas.payloads(set).is_empty());
++        // None of the modem's: refused here.
++        assert_eq!(r.set_allowed_modes(0), error::INVALID_ARGUMENTS);
++        assert_eq!(r.set_allowed_modes(TD_SCDMA), error::INVALID_ARGUMENTS);
++        // No 5G, until power cycle, and nothing else in the request.
++        m.nas.reply(set, ok(&[]));
++        let four = GSM | UMTS | LTE;
++        assert_eq!(r.set_allowed_modes(four | TD_SCDMA), error::NONE);
++        let request = vec![0x11, 2, 0, 0x1c, 0x00, 0x17, 1, 0, 0x00];
++        assert_eq!(m.nas.payloads(set), vec![request.clone()]);
++        // Again after a modem restart, which forgot it.
++        r.detach();
++        assert_eq!(r.allowed_modes(), Err(error::RADIO_NOT_AVAILABLE));
++        assert_eq!(r.set_allowed_modes(LTE), error::RADIO_NOT_AVAILABLE);
++        r.attach(m.clients());
++        assert_eq!(m.nas.payloads(set), vec![request.clone(), request]);
++    }
++
++    #[test]
++    fn network_selection_mode() {
++        let get = nas::msg::GET_SYSTEM_SELECTION_PREFERENCE;
++        let set = nas::msg::SET_SYSTEM_SELECTION_PREFERENCE;
++        let m = Modem::new();
++        m.no_sim_online();
++        let mut r = m.radio();
++        m.nas.reply(get, ok(&[]));
++        assert_eq!(r.manual_selection(), Err(error::INTERNAL_ERR));
++        // Automatic already: no request.
++        m.nas.reply(get, ok(&[0x16, 1, 0, 0]));
++        assert_eq!(r.manual_selection(), Ok(false));
++        assert_eq!(r.set_automatic_selection(), error::NONE);
++        assert!(m.nas.payloads(set).is_empty());
++        // Manual: the modem's refusal is passed on.
++        m.nas.reply(get, ok(&[0x16, 1, 0, 1]));
++        assert_eq!(r.manual_selection(), Ok(true));
++        assert_eq!(r.set_automatic_selection(), error::MODEM_ERR);
++        m.nas.reply(set, ok(&[]));
++        assert_eq!(r.set_automatic_selection(), error::NONE);
++        assert_eq!(
++            m.nas.payloads(set).last().unwrap(),
++            &[0x16, 5, 0, 0, 0, 0, 0, 0, 0x17, 1, 0, 0]
++        );
++    }
++
++    #[test]
+     fn get_and_set_usage_setting() {
+         let m = Modem::new();
+         m.no_sim_online();
+@@ -4720,7 +5060,7 @@
+ #[cfg(test)]
+ mod data_tests {
+     use super::*;
+-    use crate::data::{DataSetup, DEFAULT_EP, GATE_POLL, GATE_PROP, PROVISIONED_PROP, SIM_PROP};
++    use crate::data::{DataSetup, DEFAULT_EP, GATE_POLL, OFF_PROP};
+     use crate::testutil::*;
+     use qmi::error_code;
+     use qmi::wds::{self, ip_family, StartNetwork};
+@@ -4791,19 +5131,13 @@
+         r.process(Svc::Uim);
+     }
+ 
+-    /// Android reports the mobile data switch.
+-    fn reports(r: &mut Radio<MockT, Recorder>, on: &[bool]) {
+-        for &on in on {
+-            r.set_user_data_enabled(on);
+-        }
+-    }
+-
+     /// Someone turns the mobile data switch off and on; it was on.
+     fn switch_on(r: &mut Radio<MockT, Recorder>) {
+-        reports(r, &[true, false, true]);
++        r.set_user_data_enabled(false);
++        r.set_user_data_enabled(true);
+     }
+ 
+-    /// A ready-SIM radio with the data platform and the image's property;
++    /// A ready-SIM radio with the data platform;
+     /// the mobile data switch turned on if `open`, else off.
+     fn setup(open: bool) -> (Modem, Rc<DataSim>, Radio<MockT, Recorder>) {
+         let m = Modem::new();
+@@ -4814,7 +5148,6 @@
+         );
+         set_iccid(&m, &SIM_A);
+         let d = DataSim::new(settings());
+-        d.set_prop(GATE_PROP, "1");
+         let mut r = m.radio();
+         r.set_data_platform(d.platform());
+         r.set_user_data_enabled(false);
+@@ -4842,139 +5175,6 @@
+         res.cause == cause::DATA_SETTINGS_DISABLED
+     }
+ 
+-    /// After a wipe: the property is 1, the switch off.
+-    #[test]
+-    fn switch_decides() {
+-        let (_m, d, mut r) = setup(false);
+-        assert!(set_up_is_refused(&mut r));
+-        r.set_user_data_enabled(false);
+-        assert!(set_up_is_refused(&mut r));
+-        // Off to on can be Android's doing, see below.
+-        r.set_user_data_enabled(true);
+-        assert!(set_up_is_refused(&mut r));
+-        r.set_user_data_enabled(false);
+-        assert!(set_up_is_refused(&mut r));
+-        assert!(d.wds.borrow().is_empty());
+-        r.set_user_data_enabled(true);
+-        assert!(!set_up_is_refused(&mut r));
+-        r.set_user_data_enabled(false);
+-        assert!(set_up_is_refused(&mut r));
+-        // Chosen for this SIM already: once is enough from now on.
+-        r.set_user_data_enabled(true);
+-        assert!(!set_up_is_refused(&mut r));
+-    }
+-
+-    /// A radio with SIM B in, which nobody allowed; SIM A is.
+-    fn other_sim() -> (Modem, Rc<DataSim>, Radio<MockT, Recorder>) {
+-        let (m, d, mut r) = setup(true);
+-        card(&m, &mut r, None);
+-        set_iccid(&m, &SIM_B);
+-        card(&m, &mut r, Some(USIM_READY));
+-        (m, d, r)
+-    }
+-
+-    /// What Android sends by itself with another SIM in, per place in
+-    /// `DataSettingsManager` (frameworks/opt/telephony).
+-    #[test]
+-    fn android_alone_never_allows_a_sim() {
+-        for seq in [
+-            // Boot and phone process start: initialized, service bound,
+-            // SIM_LOADED; one setting for all SIMs.
+-            &[true, true, true][..],
+-            // The same, with the default or the old SIM's setting until the
+-            // subscription is known.
+-            &[false, false, true],
+-            &[false, true, true],
+-            &[true, true, false],
+-            // SIM insert or swap: SIM_LOADED.
+-            &[true],
+-            &[false, true],
+-            // The setup wizard ends with the setting left on: provisioning
+-            // data off, then the setting.
+-            &[false, false, false, true],
+-        ] {
+-            let (_m, d, mut r) = other_sim();
+-            reports(&mut r, seq);
+-            assert!(set_up_is_refused(&mut r), "{seq:?}");
+-            // The switch was off before the swap.
+-            let (_m, _d, mut r) = other_sim();
+-            r.set_user_data_enabled(false);
+-            r.data_client_connected();
+-            reports(&mut r, seq);
+-            assert!(set_up_is_refused(&mut r), "off, {seq:?}");
+-            assert!(d.wds.borrow().is_empty());
+-        }
+-    }
+-
+-    /// Reports from before an event that makes Android report by itself
+-    /// don't count after it, wherever it falls in a toggle.
+-    #[test]
+-    fn a_choice_does_not_span_a_sim_load_or_restart() {
+-        type Step = fn(&Modem, &mut Radio<MockT, Recorder>);
+-        let steps: [(&str, Step); 6] = [
+-            ("SIM out and in", |m, r| {
+-                card(m, r, None);
+-                card(m, r, Some(USIM_READY));
+-            }),
+-            ("SIM loaded: PIN entered", |m, r| {
+-                card(m, r, Some(USIM_PIN));
+-                card(m, r, Some(USIM_READY));
+-            }),
+-            ("swapped, no removal seen", |m, r| {
+-                set_iccid(m, &SIM_A);
+-                card(m, r, Some(USIM_READY));
+-                set_iccid(m, &SIM_B);
+-                card(m, r, Some(USIM_READY));
+-            }),
+-            ("phone process restart", |_, r| r.data_client_connected()),
+-            ("modem restart", |m, r| {
+-                r.detach();
+-                r.attach(m.clients());
+-            }),
+-            ("ICCID unreadable for a while", |m, r| {
+-                m.uim.reply(uim::msg::READ_TRANSPARENT, fail(3, &[]));
+-                card(m, r, Some(USIM_READY));
+-                set_iccid(m, &SIM_B);
+-                card(m, r, Some(USIM_READY));
+-            }),
+-        ];
+-        for (name, step) in steps {
+-            for (before, after) in [
+-                (&[true, false][..], &[true][..]),
+-                (&[true], &[false, true]),
+-                (&[], &[false, true]),
+-            ] {
+-                let (m, _d, mut r) = other_sim();
+-                reports(&mut r, before);
+-                step(&m, &mut r);
+-                reports(&mut r, after);
+-                assert!(
+-                    set_up_is_refused(&mut r),
+-                    "{name}: {before:?} then {after:?}"
+-                );
+-                // Someone toggles once more.
+-                reports(&mut r, &[false, true]);
+-                assert!(!set_up_is_refused(&mut r), "{name}");
+-            }
+-        }
+-    }
+-
+-    /// The SIM is identified late: what came before doesn't count.
+-    #[test]
+-    fn toggles_before_the_sim_is_known_do_not_count() {
+-        let (m, _d, mut r) = setup(true);
+-        card(&m, &mut r, None);
+-        m.uim.reply(uim::msg::READ_TRANSPARENT, fail(3, &[]));
+-        card(&m, &mut r, Some(USIM_READY));
+-        switch_on(&mut r);
+-        assert_eq!(r.data_gate(), Err(Closed::NoSim));
+-        set_iccid(&m, &SIM_B);
+-        card(&m, &mut r, Some(USIM_READY));
+-        assert_eq!(r.data_gate(), Err(Closed::OtherSim));
+-        reports(&mut r, &[false, true]);
+-        assert_eq!(r.data_gate(), Err(Closed::OtherSim));
+-    }
+-
+     /// The modem's status for the removal was missed: the new SIM is
+     /// recognized by its ICCID, and the calls of the old one end.
+     #[test]
+@@ -4985,9 +5185,9 @@
+         set_iccid(&m, &SIM_B);
+         card(&m, &mut r, Some(USIM_READY));
+         assert_ne!(r.data.epoch(), epoch);
+-        assert_eq!(r.data_gate(), Err(Closed::OtherSim));
+         check_gate(&mut r, Instant::now());
+         assert!(r.data_call_list().is_empty());
++        assert!(!set_up_is_refused(&mut r));
+     }
+ 
+     /// [`setup`] with the switch turned on, but the modem answering UIM
+@@ -5035,9 +5235,6 @@
+             set_iccid(&m, &SIM_B);
+             r.retry_card(due);
+             assert_eq!(r.card_retry_due(), None);
+-            assert_eq!(r.data_gate(), Err(Closed::OtherSim));
+-            set_iccid(&m, &SIM_A);
+-            card(&m, &mut r, Some(USIM_READY));
+             assert!(!set_up_is_refused(&mut r));
+         }
+     }
+@@ -5123,21 +5320,6 @@
+         assert!(due > Instant::now() + Duration::from_secs(1));
+     }
+ 
+-    /// A swap nothing was reported of at all is seen at the next setup.
+-    #[test]
+-    fn setup_reads_the_iccid_first() {
+-        let (m, d, mut r) = setup(true);
+-        set_iccid(&m, &SIM_B);
+-        assert_eq!(r.data_gate(), Ok(()), "not noticed yet");
+-        assert!(set_up_is_refused(&mut r));
+-        assert_eq!(r.data.gate_logged, Some(Closed::OtherSim));
+-        assert!(d.wds.borrow().is_empty());
+-        // Refused by what is known already: no read.
+-        let n = m.uim.payloads(uim::msg::READ_TRANSPARENT).len();
+-        assert!(set_up_is_refused(&mut r));
+-        assert_eq!(m.uim.payloads(uim::msg::READ_TRANSPARENT).len(), n);
+-    }
+-
+     /// An approved SIM whose ICCID read fails once (a timeout, or twice an
+     /// error) is back by itself, without a card status or the switch.
+     #[test]
+@@ -5192,39 +5374,21 @@
+         assert_eq!(r.card_retry_due(), None);
+     }
+ 
+-    /// After the last retry, a setup finds the allowed SIM again with one
+-    /// read; another SIM stays refused.
++    /// After the last retry, a setup finds the SIM again with one read.
+     #[test]
+     fn setup_reads_the_iccid_after_the_last_retry() {
+-        for (ef, refused) in [(&SIM_A, false), (&SIM_B, true)] {
++        for ef in [&SIM_A, &SIM_B] {
+             let (m, _d, mut r) = setup(true);
+             m.uim.reply(uim::msg::READ_TRANSPARENT, fail(3, &[]));
+             card(&m, &mut r, Some(USIM_READY));
+             run_card_retries(&mut r);
+             set_iccid(&m, ef);
+             let n = m.uim.payloads(uim::msg::READ_TRANSPARENT).len();
+-            assert_eq!(set_up_is_refused(&mut r), refused);
++            assert!(!set_up_is_refused(&mut r));
+             assert_eq!(m.uim.payloads(uim::msg::READ_TRANSPARENT).len(), n + 1);
+         }
+     }
+ 
+-    /// The SIM found by a retry is another one: still refused.
+-    #[test]
+-    fn iccid_retry_finding_another_sim_stays_closed() {
+-        let (m, _d, mut r) = setup(true);
+-        m.uim.reply(uim::msg::READ_TRANSPARENT, fail(3, &[]));
+-        card(&m, &mut r, Some(USIM_READY));
+-        set_iccid(&m, &SIM_B);
+-        let names = m.nas.payloads(nas::msg::GET_OPERATOR_NAME).len();
+-        r.retry_card(r.card_retry_due().unwrap());
+-        assert_eq!(r.data_gate(), Err(Closed::OtherSim));
+-        assert_eq!(
+-            m.nas.payloads(nas::msg::GET_OPERATOR_NAME).len(),
+-            names + 1,
+-            "the new SIM's provider name is asked for"
+-        );
+-    }
+-
+     /// A setup on its way while a card status is being looked into: the
+     /// network isn't started, whatever the ICCID turns out to be.
+     #[test]
+@@ -5256,27 +5420,6 @@
+         assert!(!set_up_is_refused(&mut r));
+     }
+ 
+-    /// Before setup is finished one `svc data enable` gives on, off, on:
+-    /// the setting, the provisioning value at SIM_LOADED, and the setting
+-    /// when setup ends.
+-    #[test]
+-    fn reports_before_setup_is_finished_do_not_count() {
+-        let (_m, d, mut r) = other_sim();
+-        for (before, after) in [
+-            (&[true, false][..], &[true][..]),
+-            (&[true, false, true], &[true]),
+-            (&[true], &[false, true]),
+-        ] {
+-            d.props.lock().unwrap().remove(PROVISIONED_PROP);
+-            reports(&mut r, before);
+-            d.set_prop(PROVISIONED_PROP, "1");
+-            reports(&mut r, after);
+-            assert!(set_up_is_refused(&mut r), "{before:?} then {after:?}");
+-        }
+-        reports(&mut r, &[false, true]);
+-        assert!(!set_up_is_refused(&mut r));
+-    }
+-
+     /// One failed ICCID read is repeated at once and changes nothing.
+     #[test]
+     fn iccid_read_is_tried_twice() {
+@@ -5302,243 +5445,56 @@
+         assert!(r.data_call_list().is_empty());
+     }
+ 
+-    /// What Android is told per reason, and that only a refusal the switch
+-    /// can't end names a time.
++    /// Android's switch and roaming setting decide, and what Android is told
++    /// per reason: only a refusal the settings can't end names a time.
+     #[test]
+-    fn refusals_name_cause_and_retry_time() {
++    fn settings_decide() {
+         let (m, d, mut r) = setup(true);
+         let refusal = |r: &mut Radio<MockT, Recorder>| {
+             let (e, res) = r.setup_data_call(&profile(protocol::IP));
+             assert_eq!((e, res.cause), (error::NONE, cause::DATA_SETTINGS_DISABLED));
+             (r.data.gate_logged.unwrap(), res.suggested_retry_ms)
+         };
+-        d.set_prop(GATE_PROP, "0");
++        d.set_prop(OFF_PROP, "0");
+         assert_eq!(refusal(&mut r), (Closed::Property, 10_000));
+-        d.set_prop(GATE_PROP, "1");
++        d.props.lock().unwrap().remove(OFF_PROP);
+         r.set_user_data_enabled(false);
+         assert_eq!(refusal(&mut r), (Closed::SwitchOff, -1));
+         r.set_user_data_enabled(true);
+         card(&m, &mut r, None);
+         assert_eq!(refusal(&mut r), (Closed::NoSim, 10_000));
++        // Another SIM: Android's settings are the same ones.
+         set_iccid(&m, &SIM_B);
+         card(&m, &mut r, Some(USIM_READY));
+-        assert_eq!(refusal(&mut r), (Closed::OtherSim, -1));
++        assert_eq!(r.data_gate(), Ok(()));
+         // A new service: Android hasn't called it yet.
+-        let mut r = m.radio();
+-        r.set_data_platform(d.platform());
+-        assert_eq!(refusal(&mut r), (Closed::NotTold, 10_000));
++        let mut n = m.radio();
++        n.set_data_platform(d.platform());
++        assert_eq!(refusal(&mut n), (Closed::NotTold, 10_000));
+         assert!(d.wds.borrow().is_empty());
+-    }
+-
+-    /// A reboot or a crash of this service: Android reports the switch as
+-    /// on without anyone touching it. Good for the same SIM only.
+-    #[test]
+-    fn restart_keeps_the_permission_for_the_same_sim() {
+-        let (m, d, _) = setup(true);
+-        let restart = || {
+-            let mut r = m.radio();
+-            r.set_data_platform(d.platform());
+-            r.set_user_data_enabled(true);
+-            r
+-        };
+-        assert!(!set_up_is_refused(&mut restart()));
+-        set_iccid(&m, &SIM_B);
+-        let mut r = restart();
+-        assert!(set_up_is_refused(&mut r));
+-        // Repeated by Android at SIM_LOADED: still nobody's choice.
+-        r.set_user_data_enabled(true);
+-        assert!(set_up_is_refused(&mut r));
+-        switch_on(&mut r);
+         assert!(!set_up_is_refused(&mut r));
+-        // The choice moved to SIM B.
+-        set_iccid(&m, &SIM_A);
+-        assert!(set_up_is_refused(&mut restart()));
+-        // Never chosen on this /data (an update with the switch on).
+-        d.props.lock().unwrap().remove(SIM_PROP);
+-        assert!(set_up_is_refused(&mut restart()));
+-    }
+-
+-    fn approval_ids() -> (String, String) {
+-        (
+-            crate::data::sim_id("89314400000000000001"),
+-            crate::data::sim_id("89314400000000000002"),
+-        )
+-    }
+-
+-    /// A person's approval for the SIM that is in allows it with the
+-    /// switch just on, no off and on.
+-    #[test]
+-    fn approval_allows_the_new_sim() {
+-        use crate::data::{APPROVE_PROP, NEEDED_PROP};
+-        let (_a, b) = approval_ids();
+-        let (_m, d, mut r) = other_sim();
+-        assert!(set_up_is_refused(&mut r));
+-        // The refusal says which SIM waits for an approval.
+-        assert_eq!(d.props.lock().unwrap()[NEEDED_PROP], b);
+-        d.set_prop(APPROVE_PROP, &b);
+-        assert!(!set_up_is_refused(&mut r));
+-        let p = d.props.lock().unwrap();
+-        assert_eq!(p[SIM_PROP], b);
+-        assert_eq!(p[APPROVE_PROP], "");
+-        assert_eq!(p[NEEDED_PROP], "");
+-    }
+-
+-    /// The approval alone never opens the gate: not for another SIM, not
+-    /// with the switch off, not before setup is finished, not empty, not
+-    /// after the SIM changed.
+-    #[test]
+-    fn approval_that_does_not_count() {
+-        use crate::data::APPROVE_PROP;
+-        let (a, b) = approval_ids();
+-        // For the SIM that was in before.
+-        let (_m, d, mut r) = other_sim();
+-        d.set_prop(APPROVE_PROP, &a);
+-        assert!(set_up_is_refused(&mut r));
+-        // Garbage and empty.
+-        d.set_prop(APPROVE_PROP, "ffffffff");
+-        assert!(set_up_is_refused(&mut r));
+-        d.set_prop(APPROVE_PROP, "");
+-        assert!(set_up_is_refused(&mut r));
+-        // Switch off: still refused, and the approval is void.
+-        let (_m, d, mut r) = other_sim();
+-        r.set_user_data_enabled(false);
+-        d.set_prop(APPROVE_PROP, &b);
+-        r.set_user_data_enabled(false);
+-        assert!(set_up_is_refused(&mut r));
+-        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], "");
+-        // Setup not finished.
+-        let (_m, d, mut r) = other_sim();
+-        d.props.lock().unwrap().remove(PROVISIONED_PROP);
+-        d.set_prop(APPROVE_PROP, &b);
+-        assert!(set_up_is_refused(&mut r));
+-        // Data property off.
+-        let (_m, d, mut r) = other_sim();
+-        d.set_prop(GATE_PROP, "0");
+-        d.set_prop(APPROVE_PROP, &b);
+-        assert!(set_up_is_refused(&mut r));
+-        // Not before a SIM is identified.
+-        let (m, d, mut r) = other_sim();
+-        card(&m, &mut r, None);
+-        d.set_prop(APPROVE_PROP, &b);
+-        assert!(set_up_is_refused(&mut r));
+     }
+ 
+-    /// An approval written while the switch is off (or setup unfinished)
+-    /// doesn't count when the switch is turned on later.
++    /// Roaming: closed until Android allows it, and calls that are up end
++    /// when that is taken back.
+     #[test]
+-    fn approval_written_while_off_is_void() {
+-        use crate::data::APPROVE_PROP;
+-        let (_a, b) = approval_ids();
+-        let (_m, d, mut r) = other_sim();
+-        r.set_user_data_enabled(false);
+-        d.set_prop(APPROVE_PROP, &b);
+-        r.set_user_data_enabled(true);
+-        assert!(set_up_is_refused(&mut r));
+-        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], "");
+-        // Written while on and then the switch goes off: void too.
+-        d.set_prop(APPROVE_PROP, &b);
+-        reports(&mut r, &[false]);
+-        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], "");
+-        // Written before setup was finished: gone when it is seen.
+-        let (_m, d, mut r) = other_sim();
+-        d.props.lock().unwrap().remove(PROVISIONED_PROP);
+-        d.set_prop(APPROVE_PROP, &b);
+-        assert!(set_up_is_refused(&mut r));
+-        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], "");
+-        d.set_prop(PROVISIONED_PROP, "1");
+-        assert!(set_up_is_refused(&mut r));
+-    }
+-
+-    /// The writer procedure: the switch on first (refused, the need is
+-    /// published), then the approval, then a retry with no toggling.
+-    #[test]
+-    fn approval_writer_procedure() {
+-        use crate::data::{APPROVE_PROP, NEEDED_PROP};
+-        let (_a, b) = approval_ids();
+-        let (_m, d, mut r) = other_sim();
++    fn roaming_needs_the_roaming_setting() {
++        let (_m, _d, mut r) = setup(true);
++        assert_eq!(r.data.gate(true, false), Ok(()));
++        assert_eq!(r.data.gate(true, true), Err(Closed::Roaming));
++        r.set_data_roaming_allowed(false);
++        assert_eq!(r.data.gate(true, false), Ok(()));
++        assert_eq!(r.data.gate(true, true), Err(Closed::Roaming));
++        r.set_data_roaming_allowed(true);
++        assert_eq!(r.data.gate(true, true), Ok(()));
++        let epoch = r.data.epoch();
++        r.set_data_roaming_allowed(false);
++        assert_ne!(r.data.epoch(), epoch);
++        assert_eq!(r.data.gate(true, true), Err(Closed::Roaming));
++        // Never against the switch.
++        r.set_data_roaming_allowed(true);
+         r.set_user_data_enabled(false);
+-        reports(&mut r, &[true]);
+-        assert!(set_up_is_refused(&mut r));
+-        let need = d.props.lock().unwrap()[NEEDED_PROP].clone();
+-        assert_eq!(need, b);
+-        d.set_prop(APPROVE_PROP, &need);
+-        // Android repeating the report, or its retry, takes it.
+-        r.set_user_data_enabled(true);
+-        assert!(!set_up_is_refused(&mut r));
+-        assert_eq!(d.props.lock().unwrap()[SIM_PROP], b);
+-    }
+-
+-    /// If the approval can't be cleared it doesn't count, and no approval
+-    /// survives a SIM swap meanwhile.
+-    #[test]
+-    fn approval_refused_when_it_cannot_be_cleared() {
+-        use crate::data::APPROVE_PROP;
+-        let (_a, b) = approval_ids();
+-        let fail = format!("__fail_set:{APPROVE_PROP}");
+-        let (m, d, mut r) = other_sim();
+-        d.set_prop(&fail, "1");
+-        d.set_prop(APPROVE_PROP, &b);
+-        assert!(set_up_is_refused(&mut r));
+-        assert_ne!(d.props.lock().unwrap().get(SIM_PROP), Some(&b));
+-        // The SIM changes while clearing fails: the old approval stays in
+-        // the property, but back on B it must not count once clearing works.
+-        card(&m, &mut r, None);
+-        set_iccid(&m, &SIM_A);
+-        card(&m, &mut r, Some(USIM_READY));
+-        card(&m, &mut r, None);
+-        set_iccid(&m, &SIM_B);
+-        card(&m, &mut r, Some(USIM_READY));
+-        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], b);
+-        assert!(set_up_is_refused(&mut r));
+-        d.props.lock().unwrap().remove(&fail);
+-        assert!(set_up_is_refused(&mut r));
+-        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], "");
+-    }
+-
+-    /// An approval given for SIM B is gone when the SIM changes: A and
+-    /// then B again need a new one.
+-    #[test]
+-    fn approval_does_not_outlive_the_sim() {
+-        use crate::data::APPROVE_PROP;
+-        let (a, b) = approval_ids();
+-        let (m, d, mut r) = other_sim();
+-        d.set_prop(APPROVE_PROP, &b);
+-        card(&m, &mut r, None);
+-        assert_eq!(d.props.lock().unwrap()[APPROVE_PROP], "");
+-        set_iccid(&m, &SIM_A);
+-        card(&m, &mut r, Some(USIM_READY));
+-        set_iccid(&m, &SIM_B);
+-        card(&m, &mut r, None);
+-        card(&m, &mut r, Some(USIM_READY));
+-        let _ = a;
+-        assert!(set_up_is_refused(&mut r));
+-    }
+-
+-    /// Used once: after the data property is forced to 0 and back,
+-    /// or the SIM allowed meanwhile moved on, an old approval is gone.
+-    #[test]
+-    fn approval_is_used_up() {
+-        use crate::data::APPROVE_PROP;
+-        let (_a, b) = approval_ids();
+-        let (m, d, mut r) = other_sim();
+-        d.set_prop(APPROVE_PROP, &b);
+-        assert!(!set_up_is_refused(&mut r));
+-        // SIM A back: not allowed by that approval.
+-        card(&m, &mut r, None);
+-        set_iccid(&m, &SIM_A);
+-        card(&m, &mut r, Some(USIM_READY));
+-        // A was allowed before B took over the permission: refused.
+-        reports(&mut r, &[true]);
+-        assert!(set_up_is_refused(&mut r));
+-    }
+-
+-    #[test]
+-    fn stored_sim_is_not_the_iccid() {
+-        let (_m, d, _r) = setup(true);
+-        let id = d.props.lock().unwrap()[SIM_PROP].clone();
+-        assert_eq!(id, crate::data::sim_id("89314400000000000001"));
+-        assert_eq!(id.len(), 8);
+-        assert_ne!(id, crate::data::sim_id("89314400000000000002"));
++        assert_eq!(r.data.gate(true, true), Err(Closed::SwitchOff));
+     }
+ 
+     #[test]
+@@ -5553,7 +5509,7 @@
+         assert_eq!(r.data_call_list().len(), 1);
+         assert_eq!(r.data_gate_due(t0), Some(t0 + crate::data::GATE_POLL));
+ 
+-        d.set_prop(GATE_PROP, "0");
++        d.set_prop(OFF_PROP, "0");
+         // Not due yet, then due.
+         check_gate(&mut r, t0 + Duration::from_millis(1));
+         assert_eq!(r.data_call_list().len(), 1);
+@@ -5572,53 +5528,7 @@
+         );
+         assert!(r.data_gate_due(t0).is_none());
+         assert!(set_up_is_refused(&mut r));
+-        d.set_prop(GATE_PROP, "1");
+-        assert!(!set_up_is_refused(&mut r));
+-    }
+-
+-    /// The switch stays on in Android (one setting for all SIMs), but was
+-    /// turned on for the first SIM.
+-    #[test]
+-    fn sim_change_closes_the_gate() {
+-        let (m, d, mut r) = setup(true);
+-        r.setup_data_call(&profile(protocol::IP));
+-        let now = Instant::now();
+-        // The same card reporting again changes nothing.
+-        card(&m, &mut r, Some(USIM_PIN));
+-        check_gate(&mut r, now);
+-        assert_eq!(r.data_call_list().len(), 1);
+-
+-        // Removed: the call ends at the next check, due at once.
+-        card(&m, &mut r, None);
+-        assert_eq!(r.data_gate_due(now), Some(now));
+-        check_gate(&mut r, now);
+-        assert!(r.data_call_list().is_empty());
+-        assert!(d.wds_svc(0).sent_ids().contains(&wds::msg::STOP_NETWORK));
+-
+-        // The other SIM: closed until the switch is turned on again.
+-        set_iccid(&m, &SIM_B);
+-        card(&m, &mut r, Some(USIM_READY));
+-        r.set_user_data_enabled(true);
+-        assert!(set_up_is_refused(&mut r));
+-        assert_eq!(d.wds.borrow().len(), 1);
+-        switch_on(&mut r);
+-        assert!(!set_up_is_refused(&mut r));
+-
+-        // Turned on while no card is in: not permission for the next one.
+-        card(&m, &mut r, None);
+-        switch_on(&mut r);
+-        set_iccid(&m, &SIM_A);
+-        card(&m, &mut r, Some(USIM_READY));
+-        assert!(set_up_is_refused(&mut r));
+-    }
+-
+-    /// The same SIM taken out and put back needs no new choice.
+-    #[test]
+-    fn same_sim_back_is_open() {
+-        let (m, _d, mut r) = setup(true);
+-        card(&m, &mut r, None);
+-        assert!(set_up_is_refused(&mut r));
+-        card(&m, &mut r, Some(USIM_READY));
++        d.set_prop(OFF_PROP, "1");
+         assert!(!set_up_is_refused(&mut r));
+     }
+ 
+@@ -5637,7 +5547,7 @@
+                     card(&m, &mut r, app);
+                 }
+             } else {
+-                d.set_prop(GATE_PROP, "0");
++                d.set_prop(OFF_PROP, "0");
+             }
+             let (e, res) = r.finish_setup_data_call(out);
+             assert_eq!((e, res.cause), (error::NONE, cause::DATA_SETTINGS_DISABLED));
+@@ -5651,12 +5561,12 @@
+                 d.link_ops().last(),
+                 Some(&LinkOp::Delete("rmnet_data0".into()))
+             );
+-            d.set_prop(GATE_PROP, "1");
++            d.set_prop(OFF_PROP, "1");
+         }
+     }
+ 
+     #[test]
+-    fn property_not_1_refuses() {
++    fn property_0_refuses() {
+         // No platform at all.
+         let m = Modem::new();
+         m.no_sim_online();
+@@ -5667,14 +5577,11 @@
+             (error::REQUEST_NOT_SUPPORTED, cause::ERROR_UNSPECIFIED)
+         );
+ 
+-        // Switch on, but the property unset (or unreadable, which looks the
+-        // same) or not "1": nothing reaches the modem or the kernel.
++        // Switch on, but the property is 0: nothing reaches the modem or the
++        // kernel.
+         let (_m, d, mut r) = setup(true);
+-        for v in [None, Some(""), Some("0"), Some("true")] {
+-            d.props.lock().unwrap().remove(GATE_PROP);
+-            if let Some(v) = v {
+-                d.set_prop(GATE_PROP, v);
+-            }
++        d.set_prop(OFF_PROP, "0");
++        {
+             let (e, res) = r.setup_data_call(&profile(protocol::IPV4V6));
+             assert_eq!(e, error::NONE);
+             assert_eq!(res.cause, cause::DATA_SETTINGS_DISABLED);
+@@ -6088,7 +5995,7 @@
+         let (_m, d, mut r) = setup(true);
+         let props = d.props.clone();
+         *d.wda_hook.borrow_mut() = Some(Box::new(move || {
+-            props.lock().unwrap().insert(GATE_PROP.into(), "0".into());
++            props.lock().unwrap().insert(OFF_PROP.into(), "0".into());
+         }));
+         let (e, res) = r.setup_data_call(&profile(protocol::IPV4V6));
+         assert_eq!((e, res.cause), (error::NONE, cause::DATA_SETTINGS_DISABLED));
+@@ -6097,7 +6004,7 @@
+         assert!(r.data_call_list().is_empty());
+         assert!(r.take_ending().is_empty());
+         *d.wda_hook.borrow_mut() = None;
+-        d.set_prop(GATE_PROP, "1");
++        d.set_prop(OFF_PROP, "1");
+         let (_, res) = r.setup_data_call(&profile(protocol::IP));
+         assert_eq!(
+             (res.cause, res.ifname.as_str()),
+@@ -6129,9 +6036,9 @@
+         let (_m, d, mut r) = setup(true);
+         r.setup_data_call(&profile(protocol::IP));
+         let t0 = Instant::now();
+-        d.set_prop(GATE_PROP, "0");
++        d.set_prop(OFF_PROP, "0");
+         r.check_data_gate(t0);
+-        d.set_prop(GATE_PROP, "1");
++        d.set_prop(OFF_PROP, "1");
+         assert!(r.data_call_list().is_empty());
+         // Teardown not run yet.
+         let (_, res) = r.setup_data_call(&profile(protocol::IP));
+@@ -6158,10 +6065,10 @@
+             .ok()
+             .unwrap();
+         let out = s.run();
+-        d.set_prop(GATE_PROP, "0");
++        d.set_prop(OFF_PROP, "0");
+         let (_, res) = r.finish_setup_data_call(out);
+         assert_eq!(res.cause, cause::DATA_SETTINGS_DISABLED);
+-        d.set_prop(GATE_PROP, "1");
++        d.set_prop(OFF_PROP, "1");
+         assert_eq!(r.data.free_mux(), Some(2));
+         let ending = r.take_ending();
+         assert_eq!(r.data.free_mux(), Some(2));
+@@ -6276,6 +6183,7 @@
+                 username: "user",
+                 password: "secret",
+                 ip_family: Some(ip_family::IPV4),
++                profile_3gpp: None,
+             }
+             .encode()
+             .unwrap()
+diff --color -ruN a/daemons/radio-hal/src/service.rs b/daemons/radio-hal/src/service.rs
+--- a/daemons/radio-hal/src/service.rs
++++ b/daemons/radio-hal/src/service.rs
+@@ -198,8 +198,8 @@
+                     revents: 0,
+                 })
+                 .collect();
+-            // Wake for a pending radio power or card retry or a look at the
+-            // data gate, else wait for input. This clock stands still in
++            // Wake for a pending radio power or card retry, a look at the
++            // data gate or the cell list, else wait for input. This clock stands still in
+             // suspend, so none of them wakes the phone.
+             let timeout = {
+                 let r = self.lock();
+@@ -208,6 +208,7 @@
+                     r.mode_poll_due(),
+                     r.card_retry_due(),
+                     r.data_gate_due(Instant::now()),
++                    r.cell_info_due(),
+                 ]
+                 .into_iter()
+                 .flatten()
+@@ -251,6 +252,7 @@
+                 r.poll_mode(Instant::now());
+                 r.retry_card(Instant::now());
+                 r.check_data_gate(Instant::now());
++                r.send_cell_info(Instant::now());
+                 (r.is_gone(), r.take_ending())
+             };
+             for t in ending {
+diff --color -ruN a/daemons/radio-hal/src/testutil.rs b/daemons/radio-hal/src/testutil.rs
+--- a/daemons/radio-hal/src/testutil.rs
++++ b/daemons/radio-hal/src/testutil.rs
+@@ -10,7 +10,7 @@
+ use qmi::uim::{app_state, app_type, card_state, pin_state};
+ use qmi::{dms, dpm, nas, uim, voice, wda, wds, wms, Message, MessageType, Transport};
+ use qrtr::{Addr, CtrlPacket, PORT_CTRL};
+-use ril_core::aidl::{RadioState, SignalStrength};
++use ril_core::aidl::{RadioState, RegStateResult, SignalStrength};
+ use ril_core::Config;
+ use std::cell::{Cell, RefCell};
+ use std::collections::{HashMap, VecDeque};
+@@ -200,6 +200,7 @@
+     Sim(i32),
+     Network,
+     Signal,
++    CellInfo,
+     /// `newSms` with this PDU.
+     NewSms(Vec<u8>),
+     StatusReport(Vec<u8>),
+@@ -243,6 +244,9 @@
+     fn current_signal_strength(&self, _s: &SignalStrength) {
+         self.push(Cb::Signal);
+     }
++    fn cell_info_list(&self, _reg: &RegStateResult, _s: &SignalStrength) {
++        self.push(Cb::CellInfo);
++    }
+     fn new_sms(&self, pdu: &[u8]) -> bool {
+         if self.no_sms.get() {
+             return false;
+@@ -460,7 +464,6 @@
+         let dpm_svc = MockSvc::new(0x31);
+         dpm_svc.reply(dpm::msg::OPEN_PORT, ok(&[]));
+         *d.dpm.borrow_mut() = Some(dpm_svc);
+-        d.set_prop(crate::data::PROVISIONED_PROP, "1");
+         DATA_SIM.with(|s| *s.borrow_mut() = Some(d.clone()));
+         d
+     }

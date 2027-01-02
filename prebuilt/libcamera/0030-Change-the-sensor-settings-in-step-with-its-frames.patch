@@ -1,0 +1,94 @@
+Subject: [PATCH] Change the sensor settings in step with its frames
+
+Spread exposure changes when frames are prepared, as statistics do not arrive evenly.
+Look up what the sensor used by its own frame number, and report that.
+
+diff --git a/src/ipa/softisp/algorithms/agc.cpp b/src/ipa/softisp/algorithms/agc.cpp
+index 5f7d1a3..59d95a1 100644
+--- a/src/ipa/softisp/algorithms/agc.cpp
++++ b/src/ipa/softisp/algorithms/agc.cpp
+@@ -96,6 +96,8 @@ void Agc::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fram
+ void Agc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		  IPAFrameContext &frameContext, [[maybe_unused]] DebayerParams *params)
+ {
++	/* Not with the statistics, which do not arrive evenly */
++	glide(context);
+ 	agc_.prepare(context.activeState.agc, frameContext.agc);
+ 	frameContext.nextHeadroom = context.activeState.headroom;
+ }
+@@ -218,7 +220,7 @@ void Agc::process(IPAContext &context,
+ 		keepHighlights(context, frameContext, yHist);
+ 
+ 		auto &automatic = context.activeState.agc.automatic;
+-		glide_ = { SwIspStats::kInterval, static_cast<double>(automatic.exposure),
++		glide_ = { SwIspStats::kInterval + 2, static_cast<double>(automatic.exposure),
+ 			   automatic.gain, automatic.digitalGain, context.activeState.headroom };
+ 		if (!first) {
+ 			automatic.exposure = previous.exposure;
+@@ -226,10 +228,7 @@ void Agc::process(IPAContext &context,
+ 			automatic.digitalGain = previous.digitalGain;
+ 			context.activeState.headroom = previousHeadroom;
+ 		}
+-		glide(context);
+ 	} else {
+-		if (!hold)
+-			glide(context);
+ 		agc_.process(context.configuration.agc, context.activeState.agc, frameContext.agc, {}, metadata);
+ 	}
+ }
+diff --git a/src/ipa/softisp/softisp.cpp b/src/ipa/softisp/softisp.cpp
+index 967a83d..f4f2803 100644
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
+@@ -355,6 +355,11 @@ void IPASoftIsp::processStats(const uint32_t frame,
+ 	for (const auto &algo : algorithms())
+ 		algo->process(context_, frame, frameContext, stats_, metadata);
+ 	params_->headroom = frameContext.headroom;
++	/* What the sensor used, and not what was asked for a later frame */
++	metadata.set(controls::AnalogueGain, static_cast<float>(frameContext.sensor.gain));
++	metadata.set(controls::ExposureTime,
++		     static_cast<int32_t>(context_.configuration.agc.lineDuration.get<std::micro>() *
++					  frameContext.sensor.exposure));
+ 	metadata.set(controls::draft::DevelopParams,
+ 		     std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(params_),
+ 					      sizeof(*params_)));
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 66b0cc7..241f5a3 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -215,6 +215,8 @@ struct SimpleFrameInfo {
+ 	}
+ 
+ 	uint32_t frame;
++	/* The number the sensor knows it by. Frames without a buffer count there. */
++	uint32_t sensorFrame = 0;
+ 	Request *request;
+ 	bool metadataRequired;
+ 	bool metadataProcessed;
+@@ -1164,9 +1166,13 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 			 * queueBuffers because unique_ptr's make buffer->request() invalid
+ 			 * already here.
+ 			 */
++			const uint32_t sensorFrame = buffer->metadata().sequence;
++			SimpleFrameInfo *info = frameInfo_.find(request->sequence());
++			if (info)
++				info->sensorFrame = sensorFrame;
+ 			swIsp_->queueBuffers(request->sequence(), buffer,
+ 					     conversionQueue_.front().outputs, halfSize,
+-					     delayedCtrls_->get(request->sequence()));
++					     delayedCtrls_->get(sensorFrame));
+ 		}
+ 
+ 		conversionQueue_.pop();
+@@ -1234,8 +1240,10 @@ void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
+ 
+ void SimpleCameraData::ispStatsReady(uint32_t frame, uint32_t bufferId)
+ {
++	const SimpleFrameInfo *info = frameInfo_.find(frame);
++
+ 	swIsp_->processStats(frame, bufferId,
+-			     delayedCtrls_->get(frame));
++			     delayedCtrls_->get(info ? info->sensorFrame : frame));
+ }
+ 
+ void SimpleCameraData::metadataReady(uint32_t frame, const ControlList &metadata)

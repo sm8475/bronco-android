@@ -1,0 +1,9 @@
+# Keys and PINs in the secure world. qsee-timed only tells it the time.
+type qsee_timed, domain;
+type qsee_timed_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(qsee_timed)
+
+allow { qsee_timed hal_keymint_default hal_gatekeeper_default } tee_device:chr_file rw_file_perms;
+allow { qsee_timed hal_keymint_default hal_gatekeeper_default } qseecom_heap_device:chr_file r_file_perms;
+set_prop({ qsee_timed hal_gatekeeper_default }, vendor_tee_prop)
+get_prop(hal_keymint_default, vendor_tee_prop)
